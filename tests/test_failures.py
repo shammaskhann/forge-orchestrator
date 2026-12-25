@@ -80,7 +80,8 @@ def test_no_engine_left_blocks_with_the_reason(env):
 
 
 @pytest.mark.parametrize(
-    "path", ["tests/test_app.py", "forge.yaml", ".github/workflows/x.yml", "sub/.env", "pyproject.toml"]
+    "path",
+    ["tests/test_app.py", "forge.yaml", ".github/workflows/x.yml", "sub/.env", "pyproject.toml", "ruff.toml"],
 )
 def test_developer_cannot_change_files_outside_the_role(env, path):
     env.script(backend_dev=[{"write": {"src/app.py": "GOOD\n", path: "x"}, "text": "x"}, GOOD])
@@ -88,7 +89,7 @@ def test_developer_cannot_change_files_outside_the_role(env, path):
     assert status == "waiting"
     files = env.git("ls-tree", "-r", "--name-only", f"forge/{run_id}").split()
     assert "src/app.py" in files
-    if path in ("sub/.env", "pyproject.toml", ".github/workflows/x.yml"):
+    if path in ("sub/.env", "pyproject.toml", "ruff.toml", ".github/workflows/x.yml"):
         assert path not in files
     assert [r["status"] for r in env.tries("backend-dev")] == ["failed", "succeeded"]
     assert "outside your role" in env.tries("backend-dev")[0]["error"]

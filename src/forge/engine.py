@@ -380,8 +380,11 @@ class Orchestrator:
     # ---- stages ------------------------------------------------------------------------------
 
     async def _stage_plan(self, run) -> None:
-        cwd = self.workspace(run).ensure_main(run["base_sha"])
-        result, _ = await self.call(run, "cto", prompts.plan(run, self.config(run)), cwd, schema=Plan)
+        ws = self.workspace(run)
+        cwd = ws.ensure_main(run["base_sha"])
+        already_failing = await self._baseline(run, ws)
+        prompt = prompts.plan(run, self.config(run), already_failing)
+        result, _ = await self.call(run, "cto", prompt, cwd, schema=Plan)
         plan: Plan = result.data
         self.db.update("workflow_runs", run["id"], plan=plan.model_dump_json())
         path = self.artifact(run["id"], "plan", "plan.md", report.plan_markdown(plan))
@@ -390,6 +393,22 @@ class Orchestrator:
             self._ask(run["id"], "questions", f"the plan has open questions:\n{questions}")
         else:
             self._ask(run["id"], "plan", f"plan ready with {len(plan.tasks)} tasks: {path}")
+
+    async def _baseline(self, run, ws: Workspace) -> list[CheckResult]:
+        """Run the checks once before any work, so old failures are not blamed on agents."""
+        path = self.run_dir(run["id"]) / "baseline.json"
+        if not path.exists():
+            self.note(run["id"], "check", "running checks before any change")
+            log_dir = self.run_dir(run["id"]) / "baseline"
+            results = await run_checks(self.config(run), ws.main, log_dir, lambda: self._cancelled(run["id"]))
+            ws.reset(ws.main)
+            self._stop_if_cancelled(run["id"])
+            self.artifact(run["id"], "checks", path.name, json.dumps([asdict(r) for r in results], indent=2))
+            if failed := [r.name for r in results if not r.passed]:
+                self.note(
+                    run["id"], "check", f"WARNING: already failing before any change: {', '.join(failed)}"
+                )
+        return [r for r in self.checks(run["id"], path.name) if not r.passed]
 
     def _create_tasks(self, run_id: str, plan: Plan) -> None:
         ids = {}
@@ -563,8 +582,8 @@ class Orchestrator:
 
     # ---- fix rounds --------------------------------------------------------------------------
 
-    def checks(self, run_id: str) -> list[CheckResult]:
-        path = self.run_dir(run_id) / "checks.json"
+    def checks(self, run_id: str, name: str = "checks.json") -> list[CheckResult]:
+        path = self.run_dir(run_id) / name
         return [CheckResult(**r) for r in json.loads(path.read_text("utf-8"))] if path.exists() else []
 
     def _coder(self, run) -> str:

@@ -32,7 +32,7 @@ for stream in (sys.stdout, sys.stderr):
 
 
 def _say(message: str) -> None:
-    out.print(message, markup=False)
+    out.print(message, markup=False, soft_wrap=True)
 
 
 def _open() -> tuple[DB, Orchestrator]:

@@ -95,3 +95,10 @@ def test_rejected_delivery_goes_back_to_the_developer(env):
     env.orc().reject(run_id, "rename it")
     assert env.drive(run_id) == "waiting"
     assert env.branch_file(run_id, "src/app.py") == "GOOD v2\n"
+
+
+def test_checks_failing_before_any_change_are_reported_to_user_and_planner(env):
+    run_id = env.start()
+    env.drive(run_id)
+    assert any("already failing before any change: c" in s for s in env.said)
+    assert "app.py is not GOOD" in env.log()[0]["prompt"]

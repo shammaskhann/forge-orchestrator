@@ -46,9 +46,12 @@ def _design(run) -> str:
     )
 
 
-def plan(run, cfg: ProjectConfig) -> str:
+def plan(run, cfg: ProjectConfig, already_failing: list[CheckResult]) -> str:
     previous = f"\n# Your previous plan\n{run['plan']}\n" if run["plan"] else ""
     checks = _list(f"{c.name}: {' '.join(c.command)}" for c in cfg.checks)
+    if already_failing:
+        checks += "\n\nThese already fail before any change. Plan for them, or say what the user must fix:\n"
+        checks += "\n\n".join(f"## {r.name}\n{r.detail[-1500:]}" for r in already_failing)
     return f"""{_request(run)}{previous}
 # Your task
 Read the repository, then plan this work.
@@ -97,7 +100,7 @@ def task(run, row, cfg: ProjectConfig) -> str:
 {row["description"]}
 {extra}
 {scope}
-Do not edit dependency files, CI files, forge.yaml or any .env file unless the task says a dependency was approved.
+Do not edit dependency files, CI files, lint or test configuration, forge.yaml or any .env file unless the task says a dependency was approved.
 Make the change in the files now. Then finish with a short summary: what changed, and any known gaps.
 """
 

@@ -13,6 +13,12 @@ PROTECTED = [
     ".github/*", ".gitlab-ci.yml", ".circleci/*", "azure-pipelines.yml", "jenkinsfile",
     ".claude/*", ".opencode/*", ".agents/*", "opencode.json*", ".mcp.json",
 ]  # fmt: skip
+# These decide how work is judged, so agents may not touch them either.
+CHECK_CONFIG = [
+    "ruff.toml", ".ruff.toml", "pytest.ini", "tox.ini", "setup.cfg", "mypy.ini", ".flake8", ".coveragerc",
+    ".pre-commit-config.yaml", ".eslintrc*", "eslint.config.*", "jest.config.*", "vitest.config.*",
+    "playwright.config.*",
+]  # fmt: skip
 # Writable only when the approved plan lists new dependencies.
 MANIFESTS = [
     "pyproject.toml", "requirements*.txt", "uv.lock", "poetry.lock", "package.json", "package-lock.json",
@@ -64,6 +70,8 @@ def violations(files: list[str], writes: str, paths: Paths, allow_manifests: boo
         name = f.rsplit("/", 1)[-1]
         if _match(f, PROTECTED):
             bad.append(f"{f} (protected)")
+        elif _match(name, CHECK_CONFIG) or (name.lower() == "conftest.py" and writes != "tests"):
+            bad.append(f"{f} (configures the checks; report the problem instead)")
         elif _match(name, MANIFESTS) and not (writes == "code" and allow_manifests):
             bad.append(f"{f} (dependency file; no new dependency was approved)")
         elif writes == "tests" and not _match(f, paths.tests):

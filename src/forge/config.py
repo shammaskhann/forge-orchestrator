@@ -26,7 +26,7 @@ class EngineSettings(Strict):
 
 class Settings(Strict):
     max_coding_agents: int = Field(1, ge=1)
-    min_free_mb: int = Field(1500, ge=0)
+    min_free_mb: int = Field(1000, ge=0)
     memory_poll_seconds: float = 5
     max_fix_rounds: int = Field(2, ge=0)
     max_turns: int = 60
