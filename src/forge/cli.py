@@ -1,9 +1,8 @@
 """The `forge` command."""
 
-import asyncio
+import os
 import shutil
 import sys
-import tempfile
 from pathlib import Path
 
 import psutil
@@ -13,14 +12,17 @@ from pydantic import ValidationError
 from rich.console import Console
 from rich.table import Table
 
-from .adapters import all_adapters
 from .config import Check, ProjectConfig, home, load_project, load_settings
-from .db import DB, now
+from .db import DB
+from .doctor import engine_status
 from .engine import ForgeError, Orchestrator, drive
 from .models import Status
-from .process import run_process
+from .projects import register
 from .registry import load_agents, load_skills
 from .workspace import GitError, git
+
+if sys.stdout is None:  # started from the desktop shortcut, without a console
+    sys.stdout = sys.stderr = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
 
 app = typer.Typer(
     no_args_is_help=True, add_completion=False, help="Run AI coding agents through a controlled workflow."
@@ -74,11 +76,7 @@ def init(path: Path = typer.Argument(Path("."), help="A git repository")):
         return
     cfg = load_project(repo)
     db, _ = _open()
-    db.run(
-        """INSERT INTO projects (name, path, config, created_at) VALUES (?, ?, ?, ?)
-           ON CONFLICT(path) DO UPDATE SET name = excluded.name, config = excluded.config""",
-        cfg.name, str(repo), cfg.model_dump_json(), now(),
-    )  # fmt: skip
+    register(db, repo, cfg)
     _say(f"Registered {cfg.name} with checks: {', '.join(c.name for c in cfg.checks)}")
 
 
@@ -199,25 +197,42 @@ def doctor():
     disk = shutil.disk_usage(home()).free // 2**30
     add("disk", disk >= 5, f"{disk} GB free at {home()}")
     usable = set()
-    for a in all_adapters(settings).values():
-        exe = a.executable()
-        if not a.config.enabled or not exe:
-            add(a.name, False, "disabled" if exe else "not installed", required=False)
-            continue
-        good, detail = True, "no sign-in needed"
-        if args := a.status_command():
-            with tempfile.TemporaryDirectory() as tmp:
-                p = asyncio.run(run_process([exe, *args], Path(tmp), Path(tmp) / "log", timeout=45))
-            good = a.signed_in(p)
-            detail = "signed in" if good else "not signed in"
-        if good:
-            usable.add(a.name)
-        add(a.name, good, f"{detail}; model {a.model or 'default'}", required=False)
+    for e in engine_status(settings):
+        if e["ready"]:
+            usable.add(e["name"])
+        add(e["name"], e["ready"], f"{e['detail']}; model {e['model']}", required=False)
     for agent in load_agents().values():
         if not usable & set(agent.engines):
             add(agent.id, False, "none of its engines is usable")
     out.print(table)
     raise typer.Exit(0 if ok else 1)
+
+
+@app.command()
+def ui(
+    window: bool = typer.Option(True, help="Open a window; --no-window only prints the address"),
+    shortcut: bool = typer.Option(False, "--shortcut", help="Put a FORGE shortcut on the desktop and exit"),
+):
+    """Open the FORGE app."""
+    from .server import Server, running_url, serve
+    from .window import create_shortcut, open_window
+
+    if shortcut:
+        _say(f"Created {create_shortcut()}")
+        return
+    server = None if (url := running_url()) else Server()
+    _say(f"FORGE is at {url or server.url}")
+    if window:
+        open_window(url or server.url)
+    if server:
+        serve(server)
+
+
+@app.command(hidden=True)
+def work(run_id: str):
+    """Advance a run; started by the app."""
+    _, orc = _open()
+    drive(orc, run_id)
 
 
 def main() -> None:
@@ -226,3 +241,7 @@ def main() -> None:
     except (ForgeError, GitError, ValidationError, FileNotFoundError) as e:
         _say(f"error: {e}")
         sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

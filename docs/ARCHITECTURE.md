@@ -52,3 +52,16 @@ attempt as a patch, and retries that task only.
 
 Subclass `Adapter` in `adapters/`, add it to `all_adapters`, and list it in the agents that may use it. Test first
 that the engine can be kept away from the shell and inside the workspace. If it can't, leave `can_write = False`.
+
+## The app window
+
+`forge ui` starts a standard-library HTTP server (`server.py`) and opens `ui/` in a browser app window. It has no
+build step and no dependencies.
+
+- **State** still lives only in SQLite. `view.py` turns it into JSON and the page asks for it every 1 to 4 seconds.
+- **Work** runs in a separate `forge.cli work <run>` process, so closing the window or its server does not stop a run.
+  If a worker dies, the run shows as interrupted and can be resumed.
+- **Activity** comes from each engine's own event stream, saved in the attempt's `agent.out` and read by `activity.py`.
+- **Attachments** are kept with the run and copied into each worktree's `.forge-context/`, which git ignores.
+- **Security:** the server can start agents, so it binds to 127.0.0.1, checks the `Host` header, and requires a random
+  token that only its own page has. The page adds agent output as text nodes only, under a strict content policy.

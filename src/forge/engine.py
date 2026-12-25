@@ -6,6 +6,7 @@ Stage and status live in SQLite, so a run continues from its last stage after a 
 import asyncio
 import json
 import os
+import re
 import secrets
 from collections.abc import Callable
 from dataclasses import asdict
@@ -95,7 +96,20 @@ class Orchestrator:
         self.db.insert("artifacts", run_id=run_id, kind=kind, path=str(path), created_at=now())
         return path
 
-    def create_run(self, project, request: str) -> str:
+    def attach(self, run_id: str, files: list[tuple[str, bytes]]) -> None:
+        """Store files from the user. Agents get copies inside their own worktree."""
+        folder = self.run_dir(run_id) / "attachments"
+        names = json.loads(self.row(run_id)["attachments"])
+        for raw, content in files:
+            clean = re.sub(r"[^\w. ()-]", "_", re.split(r"[\\/]", raw)[-1]).strip(". ")[-80:] or "file"
+            # The prefix keeps names unique and clear of reserved Windows names such as CON.
+            name = f"{len(names) + 1}-{clean}"
+            folder.mkdir(exist_ok=True)
+            (folder / name).write_bytes(content)
+            names.append(name)
+        self.db.update("workflow_runs", run_id, attachments=json.dumps(names))
+
+    def create_run(self, project, request: str, files: list[tuple[str, bytes]] = ()) -> str:
         cfg = ProjectConfig.model_validate_json(project["config"])
         repo = Path(project["path"])
         if git(repo, "status", "--porcelain").strip():
@@ -108,8 +122,16 @@ class Orchestrator:
             status=Status.RUNNING, base_sha=head(repo, cfg.base_branch), config=project["config"],
             created_at=now(), updated_at=now(),
         )  # fmt: skip
+        self.attach(run_id, files)
         self.note(run_id, "run", f"run {run_id} created")
         return run_id
+
+    def active(self) -> str | None:
+        """The run a FORGE process is working on now, if any."""
+        for r in self.db.all("SELECT * FROM workflow_runs WHERE owner_pid IS NOT NULL"):
+            if is_alive(r["owner_pid"], r["owner_started"]):
+                return r["id"]
+        return None
 
     # ---- decisions by the user ---------------------------------------------------------------
 
@@ -223,11 +245,8 @@ class Orchestrator:
     def _claim(self, run_id: str) -> None:
         with self.db.tx():
             # One active run per machine, so the memory and agent limits hold.
-            for r in self.db.all("SELECT * FROM workflow_runs WHERE owner_pid IS NOT NULL"):
-                if is_alive(r["owner_pid"], r["owner_started"]):
-                    raise ForgeError(
-                        f"run {r['id']} is active (pid {r['owner_pid']}); wait for it or cancel it"
-                    )
+            if other := self.active():
+                raise ForgeError(f"run {other} is active; wait for it or cancel it")
             me = psutil.Process(os.getpid())
             self.db.update("workflow_runs", run_id, owner_pid=me.pid, owner_started=me.create_time())
 
@@ -284,6 +303,10 @@ class Orchestrator:
         agent, run_id = self.agents[agent_id], run["id"]
         engines, skipped = self.router.candidates(agent, avoid)
         problems, base = list(skipped), prompts.role(agent, self.skills) + prompt
+        for name in json.loads(run["attachments"]):
+            write_context(
+                cwd, f"attachments/{name}", (self.run_dir(run_id) / "attachments" / name).read_bytes()
+            )
         repo = Path(self.project(run)["path"])
         for engine in engines:
             feedback = ""

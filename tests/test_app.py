@@ -1,0 +1,299 @@
+import base64
+import http.client
+import json
+import re
+import subprocess
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+
+from forge import projects
+from forge.activity import read_activity
+from forge.adapters.fake import Fake
+from forge.config import ROOT
+from forge.db import DB
+from forge.engine import drive
+from forge.server import Server
+from forge.workspace import GitError
+
+
+class Client:
+    def __init__(self, server):
+        self.server = server
+
+    def raw(self, method, path, body=None, **headers):
+        c = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=30)
+        try:
+            c.request(method, path, body, headers)
+            r = c.getresponse()
+            return r.status, r.read(), dict(r.getheaders())
+        finally:
+            c.close()
+
+    def __call__(self, path, body=None):
+        headers = {"X-Forge-Token": self.server.token}
+        data = None if body is None else json.dumps(body)
+        code, out, _ = self.raw("GET" if body is None else "POST", f"/api/{path}", data, **headers)
+        return code, json.loads(out)
+
+
+@pytest.fixture
+def client(env, monkeypatch):
+    writers = {"claude": True, "opencode": True, "antigravity": False}
+    fakes = {name: Fake(env.settings, name, can_write) for name, can_write in writers.items()}
+    monkeypatch.setattr("forge.engine.all_adapters", lambda settings: fakes)
+    monkeypatch.setattr("forge.server.load_settings", lambda: env.settings)
+    server = Server(0)
+    server.launched = []
+    server.app.launch = server.launched.append
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield Client(server)
+    server.shutdown()
+    server.server_close()
+
+
+def file(name, data=b"x"):
+    return {"name": name, "data": base64.b64encode(data).decode()}
+
+
+def work(env, client):
+    """Do what the worker process would do for the last launched run."""
+    return drive(env.orc(), client.server.launched[-1])
+
+
+def open_repo(env, client):
+    info = client("project/inspect", {"path": str(env.repo)})[1]
+    code, out = client("project/save", info)
+    assert code == 200, out
+    return out["id"]
+
+
+# ---- who may talk to the server
+
+
+def test_only_the_page_can_use_the_api(client):
+    token, port = client.server.token, client.server.server_port
+    assert client.server.server_address[0] == "127.0.0.1"
+    assert client.raw("GET", "/api/state")[0] == 403
+    assert client.raw("GET", "/api/state", **{"X-Forge-Token": "wrong"})[0] == 403
+    assert client.raw("GET", "/api/state", **{"X-Forge-Token": "\u00e9"})[0] == 403
+    assert client.raw("POST", "/api/run", "{}", Origin="https://evil.example")[0] == 403
+    # DNS rebinding: another site's name that resolves to 127.0.0.1
+    evil = {"X-Forge-Token": token, "Host": f"evil.example:{port}"}
+    assert client.raw("GET", "/api/state", **evil)[0] == 403
+    assert client.raw("GET", "/", Host=f"evil.example:{port}")[0] == 403
+    assert client("state")[0] == 200
+
+
+def test_pages_are_a_fixed_list_with_strict_headers(client):
+    code, body, headers = client.raw("GET", "/")
+    assert code == 200 and client.server.token.encode() in body
+    assert "script-src 'self';" in headers["Content-Security-Policy"]
+    assert headers["X-Frame-Options"] == "DENY" and "Access-Control-Allow-Origin" not in headers
+    for path in ("/../server.py", "/..%2fserver.py", "/forge.ico/../../cli.py", "/ui/app.js"):
+        assert client.raw("GET", path)[0] == 403
+
+
+def test_page_script_never_builds_html_from_text():
+    script = (ROOT / "src/forge/ui/app.js").read_text("utf-8")
+    assert not re.search(
+        r"innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(|new Function", script
+    )
+
+
+def test_bad_requests_are_answered(client):
+    assert client("nothing")[0] == 404
+    assert client("run", {})[0] == 400
+    assert client("run/none")[0] == 409
+    assert client("run/../../x")[0] in (404, 409)
+    token = {"X-Forge-Token": client.server.token}
+    for body in ("[1]", "{", "null"):
+        assert client.raw("POST", "/api/run", body, **token)[0] == 400
+    assert client.raw("POST", "/api/run", "x", **token | {"Content-Length": str(10**9)})[0] == 409
+    assert client.raw("POST", "/api/run", "x", **token | {"Content-Length": "-1"})[0] == 400
+
+
+def test_first_requests_can_arrive_together(tmp_path):
+    for n in range(8):
+        path = tmp_path / str(n) / "forge.db"
+        with ThreadPoolExecutor(6) as pool:
+            list(pool.map(lambda _, p=path: DB(p).close(), range(6)))
+        db = DB(path)
+        db.conn.execute("PRAGMA busy_timeout=100")
+        db.event(None, "x", "writable")  # nobody still holds the lock
+        db.close()
+
+
+def test_internal_errors_reach_the_window(client, monkeypatch):
+    monkeypatch.setattr("forge.view.state", lambda *a: 1 / 0)
+    code, out = client("state")
+    assert code == 500 and "division" in out["error"]
+
+
+# ---- working with runs
+
+
+def test_whole_run_from_the_window(env, client):
+    env.script()
+    project = open_repo(env, client)
+    code, out = client("run", {"project": project, "text": "build it", "files": [file("spec.md", b"SPEC")]})
+    assert code == 200 and client.server.launched == [out["id"]]
+    run = f"run/{out['id']}"
+    assert work(env, client) == "waiting"
+    detail = client(run)[1]
+    assert detail["waiting_for"] == "plan" and detail["attachments"] == ["1-spec.md"]
+    assert client(f"{run}/merge", {})[0] == 409  # nothing to deliver yet
+    assert client(f"{run}/reject", {"text": " "})[0] == 409
+    assert client(f"{run}/approve", {})[0] == 200
+    assert work(env, client) == "waiting"
+    detail = client(run)[1]
+    assert detail["waiting_for"] == "delivery" and detail["report"]
+    assert {a["agent"] for a in detail["attempts"]} >= {"cto", "backend-dev", "code-reviewer"}
+    assert [t["decision"] for t in detail["timeline"] if t["kind"] == "approval"] == ["approved", "pending"]
+    assert "+GOOD" in client(f"{run}/diff")[1]["diff"]
+    assert client(f"{run}/approve", {})[0] == 409  # must choose whether to merge
+    before = len(client.server.launched)
+    assert client(f"{run}/merge", {}) == (200, {})
+    assert len(client.server.launched) == before
+    assert (env.repo / "src/app.py").read_text() == "GOOD\n"
+    assert client(run)[1]["status"] == "delivered"
+
+
+def test_accept_leaves_main_alone(env, client):
+    env.script()
+    run_id, _ = env.to_delivery()
+    assert client(f"run/{run_id}/accept", {})[0] == 200
+    assert not (env.repo / "src/app.py").exists() and env.run(run_id)["status"] == "delivered"
+
+
+def test_uncommitted_work_is_shown_then_committed(env, client):
+    env.script()
+    project = open_repo(env, client)
+    (env.repo / "mine.txt").write_text("draft")
+    request = {"project": project, "text": "build it"}
+    assert client("run", request)[1] == {"uncommitted": ["?? mine.txt"]}
+    assert client.server.launched == []
+    assert client(f"project/{project}/commit", {})[0] == 200
+    assert "id" in client("run", request)[1]
+
+
+def test_attachments_reach_agents_but_never_the_branch(env, client):
+    env.script()
+    project = open_repo(env, client)
+    names = ["..\\..\\evil.txt", "../../CON", "a.png", "a.png", "..", ""]
+    out = client("run", {"project": project, "text": "x", "files": [file(n) for n in names]})[1]
+    folder = env.home / "runs" / out["id"] / "attachments"
+    saved = sorted(p.name for p in folder.iterdir())
+    assert saved == ["1-evil.txt", "2-CON", "3-a.png", "4-a.png", "5-file", "6-file"]
+    assert not (env.home / "evil.txt").exists() and not (env.home / "runs/evil.txt").exists()
+    work(env, client)
+    client(f"run/{out['id']}/approve", {})
+    assert work(env, client) == "waiting"
+    assert "a.png" not in env.git("ls-tree", "-r", "--name-only", f"forge/{out['id']}")
+    log = (env.home / "fake/log.jsonl").read_text("utf-8").splitlines()
+    prompts = {x["agent"]: x["prompt"] for x in map(json.loads, log)}
+    for agent in ("cto", "backend-dev", "code-reviewer"):
+        assert "/attachments/" in prompts[agent] and "3-a.png" in prompts[agent]
+
+
+def test_too_many_or_broken_files_create_no_run(env, client):
+    project = open_repo(env, client)
+    for files in ([file("a")] * 11, [file("big", b"x" * (10 * 2**20 + 1))], [{"name": "a", "data": "%%%"}]):
+        assert client("run", {"project": project, "text": "x", "files": files})[0] in (400, 409)
+    assert client("state")[1]["runs"] == []
+
+
+def test_dead_worker_shows_as_interrupted(env, client):
+    env.script()
+    run_id = env.start()
+    old = "2020-01-01T00:00:00+00:00"
+    env.db.run(
+        "UPDATE workflow_runs SET status='running', owner_pid=NULL, updated_at=? WHERE id=?", old, run_id
+    )
+    assert client(f"run/{run_id}")[1]["status"] == "interrupted"
+    assert client(f"run/{run_id}/resume", {})[0] == 200
+    assert client.server.launched == [run_id]
+
+
+# ---- opening projects
+
+
+@pytest.mark.parametrize(
+    ("files", "expected"),
+    [
+        ({"package.json": '{"scripts": {"test": "vitest", "build": "x"}}', "package-lock.json": "{}"},
+         ["npm run test", "npm run build"]),
+        ({"package.json": '{"scripts": {"test": "echo no test specified"}}'}, []),
+        ({"package.json": "broken"}, []),
+        ({"pubspec.yaml": ""}, ["flutter analyze", "flutter test"]),
+        ({"requirements.txt": ""}, ["python -m pytest -q"]),
+        ({"uv.lock": "", "pyproject.toml": ""}, ["uv run --no-sync pytest -q"]),
+        ({"Cargo.toml": ""}, ["cargo test"]),
+        ({"go.mod": ""}, ["go test ./..."]),
+        ({}, []),
+    ],
+)  # fmt: skip
+def test_checks_are_suggested(tmp_path, files, expected):
+    for name, text in files.items():
+        (tmp_path / name).write_text(text)
+    assert [" ".join(c.command) for c in projects.suggest_checks(tmp_path)[1]] == expected
+
+
+def test_plain_folder_becomes_a_repository_without_its_secrets(env, client, monkeypatch, tmp_path):
+    for role in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{role}_NAME", "t")
+        monkeypatch.setenv(f"GIT_{role}_EMAIL", "t@localhost")
+    folder = tmp_path / "plain"
+    folder.mkdir()
+    (folder / "a.py").write_text("1")
+    (folder / ".env").write_text("KEY=1")
+    info = client("project/inspect", {"path": str(folder)})[1]
+    assert info["git"] is False
+    body = info | {"checks": [{"name": "t", "command": ["python", "-V"]}]}
+    assert client("project/save", body)[0] == 409 and not (folder / ".git").exists()
+    assert client("project/save", body | {"create_git": True})[0] == 200
+    tracked = subprocess.run(["git", "ls-files"], cwd=folder, capture_output=True, text=True).stdout.split()
+    assert sorted(tracked) == [".gitignore", "a.py", "forge.yaml"]
+
+
+def test_saving_a_project_commits_only_its_config(env, client):
+    (env.repo / "mine.txt").write_text("draft")
+    env.git("add", "mine.txt")
+    info = client("project/inspect", {"path": str(env.repo)})[1]
+    assert client("project/save", info | {"name": "renamed"})[0] == 200
+    assert env.git("show", "--name-only", "--format=", "HEAD").split() == ["forge.yaml"]
+    assert env.git("status", "--porcelain").strip() == "A  mine.txt"
+
+
+def test_missing_folder(tmp_path):
+    for bad in ("", str(tmp_path / "nope")):
+        with pytest.raises(GitError):
+            projects.inspect(bad)
+
+
+# ---- live activity
+
+
+def test_activity_of_each_engine(tmp_path):
+    def steps(engine, *events, tail=""):
+        (tmp_path / "agent.out").write_text("\n".join(json.dumps(e) for e in events) + tail, "utf-8")
+        return [(s["kind"], s["text"]) for s in read_activity(engine, str(tmp_path))]
+
+    path = "C:\\Users\\me\\.forge\\wt\\r1\\api\\src\\a.py"
+    claude = {"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "name": "Edit", "input": {"file_path": path}},
+        {"type": "tool_use", "name": "Grep", "input": {"pattern": "def x", "path": path}},
+        {"type": "text", "text": "Done"},
+    ]}}  # fmt: skip
+    assert steps("claude", claude, tail='\n{"type": "assis') == [
+        ("edit", "src/a.py"), ("search", "def x"), ("say", "Done"),
+    ]  # fmt: skip
+    tool = {"step_type": "tool", "tool_name": "read_file", "tool_info": {"parameters": {"Path": path}}}
+    updates = [
+        {"event": "step_update", "step_update": tool | {"state": s}} for s in ("ACTIVE", "DONE", "ERROR")
+    ]
+    assert steps("antigravity", *updates) == [("read", "src/a.py"), ("denied", "src/a.py")]
+    part = {"tool": "write", "state": {"status": "completed", "input": {"filePath": path}}}
+    assert steps("opencode", {"type": "tool_use", "part": part}) == [("edit", "src/a.py")]
+    assert read_activity("claude", "") == [] and read_activity("claude", str(tmp_path / "none")) == []

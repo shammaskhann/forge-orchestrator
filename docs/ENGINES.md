@@ -6,7 +6,7 @@ What each CLI did when tested on this PC (Windows 10, 25 December 2026). Retest 
 |---|---|---|---|
 | Sign-in | `claude auth login` | `agy login` | none for the free models |
 | Prompt | stdin | `-p`, or a file in `.forge-context/` if long | stdin |
-| Output | `--output-format json` | `--output-format json` | `--format json`, one event per line |
+| Output | `--output-format stream-json --verbose` | `--output-format stream-json` | `--format json`, one event per line |
 | Structured answer | `--json-schema` | `--json-schema` | none; FORGE finds JSON in the text |
 | Shell blocked | yes | yes | yes |
 | Write outside the workspace | blocked | **allowed** in edit mode | blocked |

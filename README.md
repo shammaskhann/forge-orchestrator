@@ -15,7 +15,22 @@ uv sync
 `doctor` shows which engines are ready. FORGE uses Claude Code, Antigravity (`agy`) and OpenCode, and moves to the
 next one when an engine is missing, signed out or out of quota. To sign in, run `claude auth login` or `agy login`.
 
-## Use it
+## The app
+
+```powershell
+.venv\Scripts\forge ui --shortcut   # puts FORGE on your desktop
+.venv\Scripts\forge ui              # or open it directly
+```
+
+1. **Open a project.** Pick any folder. FORGE suggests its setup and test commands; you confirm them.
+2. **Say what you want.** Paste, drop or attach images and files (up to 10, 10 MB each).
+3. **Approve the plan**, or type what should change.
+4. **Watch the agents.** Select one on the map to see only its steps. *Tasks* shows attempts, *Changes* the diff.
+5. **Merge the result**, accept it without merging, or ask for changes.
+
+Closing the window does not stop a run. The app's server listens only on this PC and stops after an hour without use.
+
+## The command line
 
 ```powershell
 cd C:\path\to\your\repo

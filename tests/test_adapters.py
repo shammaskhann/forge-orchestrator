@@ -22,13 +22,15 @@ def proc(out="", err="", code=0):
 
 def test_antigravity_structured_output():
     out = {"status": "SUCCESS", "response": "{}", "structured_output": {"a": 1}, "usage": {"input_tokens": 5}}
-    r = Antigravity(Settings()).parse(proc(json.dumps(out)))
+    r = Antigravity(Settings()).parse(proc(json.dumps({"event": "result", "result": out})))
     assert r.error_kind is None and r.data == {"a": 1}
 
 
 def test_antigravity_denied_tool_with_exit_zero_is_a_failure():
     out = {"status": "SUCCESS", "response": "", "denied_actions": [{"action": "command"}]}
-    r = Antigravity(Settings()).parse(proc(json.dumps(out), "agy: no output produced"))
+    r = Antigravity(Settings()).parse(
+        proc(json.dumps({"event": "result", "result": out}), "agy: no output produced")
+    )
     assert r.error_kind == "error"
 
 
@@ -60,7 +62,12 @@ def test_opencode_refuses_models_off_the_allowlist(tmp_path):
 
 
 def test_claude_error_flag_beats_success_subtype():
-    out = {"subtype": "success", "is_error": True, "result": "You've hit your session limit"}
+    out = {
+        "type": "result",
+        "subtype": "success",
+        "is_error": True,
+        "result": "You've hit your session limit",
+    }
     assert Claude(Settings()).parse(proc(json.dumps(out))).error_kind == "quota"
 
 

@@ -34,9 +34,10 @@ class MergeConflict(GitError):
     pass
 
 
-def git(cwd: Path, *args: str, check: bool = True) -> str:
-    # Repository hooks are skipped: FORGE commits unattended and runs its own checks.
-    base = ["git", "-c", "core.longpaths=true", "-c", "core.hooksPath=/dev/null", "-c", "core.quotepath=off"]
+def git(cwd: Path, *args: str, check: bool = True, hooks: bool = False) -> str:
+    base = ["git", "-c", "core.longpaths=true", "-c", "core.quotepath=off"]
+    if not hooks:  # FORGE commits unattended and runs its own checks
+        base += ["-c", "core.hooksPath=/dev/null"]
     proc = subprocess.run(
         [*base, *args],
         cwd=cwd,
@@ -45,6 +46,7 @@ def git(cwd: Path, *args: str, check: bool = True) -> str:
         encoding="utf-8",
         errors="replace",
         env=clean_env(),
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),  # the app has no console to share
     )
     if check and proc.returncode:
         raise GitError(f"git {' '.join(args[:3])}: {(proc.stderr or proc.stdout).strip()}")

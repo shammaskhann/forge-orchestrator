@@ -2,7 +2,7 @@ import json
 from pathlib import Path
 
 from ..process import ProcResult
-from .base import Adapter, Command, Request, Result, classify, find_json, inline_schema
+from .base import Adapter, Command, Request, Result, classify, inline_schema, json_lines
 
 CONTEXT_DIR = ".forge-context"
 _SECRET_DIRS = (".ssh", ".aws", ".azure", ".gnupg", ".kube", ".docker", ".claude", ".config", ".local/share")
@@ -30,7 +30,7 @@ class Antigravity(Adapter):
             write_context(req.cwd, "prompt.md", prompt)
             prompt = f"Read {CONTEXT_DIR}/prompt.md in the workspace and follow it exactly. Use file tools, not the shell."
         argv = [
-            exe, "--output-format", "json", "--disable-slash-commands",
+            exe, "--output-format", "stream-json", "--disable-slash-commands",
             "--settings", json.dumps({"permissions": {"deny": deny}}),
             "--print-timeout", f"{int(req.timeout)}s", "--log-file", str(log_dir / "agy.log"),
         ]  # fmt: skip
@@ -43,7 +43,8 @@ class Antigravity(Adapter):
         return Command([*argv, "-p", prompt])
 
     def parse(self, proc: ProcResult) -> Result:
-        out = find_json(proc.stdout)
+        results = [e["result"] for e in json_lines(proc.stdout) if e.get("event") == "result"]
+        out = results[-1] if results else None
         if not isinstance(out, dict) or out.get("status") != "SUCCESS":
             detail = str((out or {}).get("error") or "") or (proc.stderr or proc.stdout).strip()[-800:]
             return Result(error_kind=classify(detail), error=detail or f"exit code {proc.exit_code}")
@@ -59,10 +60,11 @@ class Antigravity(Adapter):
         return "signed in as" in (proc.stdout + proc.stderr).lower()
 
 
-def write_context(worktree: Path, name: str, text: str) -> Path:
+def write_context(worktree: Path, name: str, text: str | bytes) -> Path:
     """Put a file where every engine may read it, without it reaching a commit."""
     folder = worktree / CONTEXT_DIR
     folder.mkdir(exist_ok=True)
     (folder / ".gitignore").write_text("*\n", "utf-8")
-    (folder / name).write_text(text, "utf-8")
+    (folder / name).parent.mkdir(exist_ok=True)
+    (folder / name).write_bytes(text.encode("utf-8") if isinstance(text, str) else text)
     return folder / name

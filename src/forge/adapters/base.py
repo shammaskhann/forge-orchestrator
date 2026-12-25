@@ -110,6 +110,19 @@ def find_json(text: str) -> Any:
     return found
 
 
+def json_lines(text: str) -> list[dict]:
+    """The JSON objects in line-by-line output, ignoring anything else."""
+    found = []
+    for line in text.splitlines():
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(item, dict):
+            found.append(item)
+    return found
+
+
 def inline_schema(model: type[BaseModel]) -> dict:
     """JSON schema with $refs expanded, since engines differ in $ref support."""
     schema = model.model_json_schema()
