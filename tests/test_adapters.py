@@ -1,6 +1,8 @@
 """Parsing uses output recorded from the real CLIs, shortened."""
 
+import asyncio
 import json
+import sys
 
 import pytest
 
@@ -10,7 +12,7 @@ from forge.adapters.claude import Claude
 from forge.adapters.opencode import OpenCode
 from forge.config import EngineSettings, Settings
 from forge.models import Plan
-from forge.process import ProcResult
+from forge.process import ProcResult, run_process
 from forge.registry import load_agents, load_skills
 
 
@@ -73,3 +75,25 @@ def test_schemas_have_no_references():
 
 def test_shipped_agents_and_skills_load():
     assert len(load_agents()) == 8 and len(load_skills()) == 6
+
+
+def test_opencode_that_never_exits_is_stopped_and_its_answer_kept(tmp_path):
+    events = [
+        {"type": "text", "part": {"text": "answer"}},
+        {"type": "step_finish", "part": {"reason": "stop", "tokens": {}}},
+    ]
+    code = f"import time\nfor e in {[json.dumps(e) for e in events]!r}: print(e, flush=True)\ntime.sleep(60)"
+    engine = OpenCode(Settings())
+    p = asyncio.run(
+        run_process([sys.executable, "-c", code], tmp_path, tmp_path, timeout=40, watch=engine.watch)
+    )
+    assert p.ended == "done" and p.seconds < 20
+    assert engine.parse(p).text == "answer"
+
+
+def test_opencode_watchdog_limits(tmp_path):
+    engine, out = OpenCode(Settings()), tmp_path / "o"
+    out.write_text(json.dumps({"type": "step_finish", "part": {"reason": "tool-calls"}}) + "\n")
+    assert engine.watch(out, 200) is None and engine.watch(out, 241) == "stalled"
+    out.write_text(json.dumps({"type": "text", "part": {"text": "I will now edit"}}) + "\n")
+    assert engine.watch(out, 100) is None and engine.watch(out, 121) == "done"

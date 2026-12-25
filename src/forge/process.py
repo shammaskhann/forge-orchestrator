@@ -39,6 +39,7 @@ class ProcResult:
     cancelled: bool
     peak_mb: int
     seconds: float
+    ended: str | None = None  # set when `watch` stopped the process
 
 
 def _tree(proc: psutil.Process) -> list[psutil.Process]:
@@ -100,13 +101,15 @@ async def run_process(
     timeout: float = 600,
     cancelled: Callable[[], bool] = lambda: False,
     on_start: Callable[[int, float], None] = lambda pid, started: None,
+    watch: Callable[[Path, float], str | None] = lambda output, idle: None,
 ) -> ProcResult:
+    """`watch(output_file, seconds_since_last_output)` may return a reason to stop the process early."""
     log_dir.mkdir(parents=True, exist_ok=True)
     files = {k: log_dir / f"{name}.{k}" for k in ("in", "out", "err")}
     files["in"].write_text(stdin, "utf-8", newline="\n")
     began = time.monotonic()
     timed_out = was_cancelled = False
-    peak = 0
+    peak, ended = 0, None
     # Files rather than pipes: no deadlocks, and output survives if FORGE itself dies.
     with files["in"].open("rb") as i, files["out"].open("wb") as o, files["err"].open("wb") as e:
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
@@ -120,15 +123,18 @@ async def run_process(
         except psutil.Error:
             started = None
         try:
-            next_sample = 0.0
+            next_sample, size, grew = 0.0, 0, began
             while child.poll() is None:
                 # Walking the process table is slow on Windows, so sample less often than we poll.
                 if time.monotonic() >= next_sample:
                     peak = max(peak, _sample(child.pid, seen))
                     next_sample = time.monotonic() + 1
+                    if (new := files["out"].stat().st_size) != size:
+                        size, grew = new, time.monotonic()
+                    ended = watch(files["out"], time.monotonic() - grew)
                 timed_out = time.monotonic() - began > timeout
                 was_cancelled = cancelled()
-                if timed_out or was_cancelled:
+                if timed_out or was_cancelled or ended:
                     break
                 await asyncio.sleep(0.1)
         finally:
@@ -141,4 +147,4 @@ async def run_process(
             child.wait()
     out, err = (files[k].read_text("utf-8", errors="replace") for k in ("out", "err"))
     seconds = time.monotonic() - began
-    return ProcResult(child.returncode, out, err, timed_out, was_cancelled, peak // 2**20, seconds)
+    return ProcResult(child.returncode, out, err, timed_out, was_cancelled, peak // 2**20, seconds, ended)

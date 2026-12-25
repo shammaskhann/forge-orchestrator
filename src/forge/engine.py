@@ -343,6 +343,7 @@ class Orchestrator:
             proc = await run_process(
                 cmd.argv, req.cwd, log_dir, name="agent", stdin=cmd.stdin, env=cmd.env, timeout=req.timeout,
                 cancelled=lambda: self._cancelled(run_id),
+                watch=engine.watch,
                 on_start=lambda pid, t: self.db.update("agent_runs", attempt, pid=pid, pid_started=t),
             )  # fmt: skip
             peak = proc.peak_mb
@@ -352,6 +353,8 @@ class Orchestrator:
                 result = Result(
                     error_kind="timeout", error=f"no answer within {req.timeout / 60:.0f} minutes"
                 )
+            elif proc.ended == "stalled":
+                result = Result(error_kind="stalled", error="the engine went silent and was stopped")
             else:
                 result = engine.parse(proc)
         except (OSError, ValueError) as e:

@@ -35,6 +35,22 @@ class OpenCode(Adapter):
             [exe, "run", "--pure", "--format", "json", "-m", self.model], stdin=req.prompt, env=env
         )
 
+    def watch(self, output: Path, idle: float) -> str | None:
+        """OpenCode 1.19.6 sometimes goes silent, before or after its answer, and never exits."""
+        if idle < 5:
+            return None
+        lines = output.read_text("utf-8", errors="replace").strip().splitlines()
+        try:
+            last = json.loads(lines[-1]) if lines else {}
+        except ValueError:
+            last = {}
+        if last.get("type") == "step_finish" and (last.get("part") or {}).get("reason") == "stop":
+            return "done"
+        # Text can also come before a long tool call, so wait well past that.
+        if last.get("type") == "text" and idle > 120:
+            return "done"
+        return "stalled" if idle > 240 else None
+
     def parse(self, proc: ProcResult) -> Result:
         text, error, usage = "", "", {"input_tokens": 0, "output_tokens": 0, "estimated_usd": 0}
         for line in proc.stdout.splitlines():
@@ -52,7 +68,7 @@ class OpenCode(Adapter):
                 usage["estimated_usd"] += part.get("cost") or 0
             elif event.get("type") == "error":
                 error = json.dumps(event.get("error") or event)
-        if error or proc.exit_code or not text:
+        if error or not text or (proc.exit_code and proc.ended != "done"):
             detail = error or proc.stderr.strip()[-800:] or "empty answer"
             return Result(text, None, classify(detail), detail[-800:], usage)
         return Result(text, usage=usage)

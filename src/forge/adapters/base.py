@@ -12,7 +12,7 @@ from pydantic import BaseModel
 from ..config import EngineSettings, Settings
 from ..process import ProcResult
 
-ErrorKind = Literal["missing", "auth", "quota", "timeout", "cancelled", "malformed", "error"]
+ErrorKind = Literal["missing", "auth", "quota", "timeout", "stalled", "cancelled", "malformed", "error"]
 # Problems that a second try on the same engine will not fix.
 ENGINE_FAULTS = {"missing", "auth", "quota", "timeout"}
 
@@ -75,6 +75,10 @@ class Adapter:
 
     def parse(self, proc: ProcResult) -> Result:
         raise NotImplementedError
+
+    def watch(self, output: Path, idle: float) -> str | None:
+        """Called every second. Return "done" or "stalled" to stop a process that will not exit."""
+        return None
 
     def status_command(self) -> list[str] | None:
         """Arguments that report sign-in state, or None if no sign-in is needed."""
