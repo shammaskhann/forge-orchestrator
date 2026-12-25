@@ -8,10 +8,11 @@ What each CLI did when tested on this PC (Windows 10, 25 December 2026). Retest 
 | Prompt | stdin | `-p`, or a file in `.forge-context/` if long | stdin |
 | Output | `--output-format json` | `--output-format json` | `--format json`, one event per line |
 | Structured answer | `--json-schema` | `--json-schema` | none; FORGE finds JSON in the text |
-| Shell blocked | not tested yet | yes | yes |
-| Write outside the workspace | not tested yet | **allowed** in edit mode | blocked |
+| Shell blocked | yes | yes | yes |
+| Write outside the workspace | blocked | **allowed** in edit mode | blocked |
 | FORGE uses it for | everything | read-only work | everything |
-| Peak memory seen | not tested yet | about 410 MB | about 460 MB, 1 to 1.3 GB when it hangs |
+| Read outside the workspace | blocked | **allowed** | blocked |
+| Peak memory seen | about 130 MB on small tasks | about 410 MB | about 460 MB, 1 to 1.3 GB when it hangs |
 
 ## Antigravity
 - In `--mode accept-edits` it created a file in the parent folder without asking. FORGE therefore denies
@@ -30,5 +31,7 @@ What each CLI did when tested on this PC (Windows 10, 25 December 2026). Retest 
 
 ## Claude Code
 - FORGE uses your own sign-in; `claude -p` counts against your plan's limits.
+- A repository's own `.claude/settings.json` was ignored in testing, including a hook and broad permissions.
+- `--allowedTools Read` must not be passed: it also approves reads outside the workspace.
 - `--bare` is not used because it needs an API key.
 - Its OS sandbox does not support native Windows.

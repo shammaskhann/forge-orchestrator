@@ -21,7 +21,7 @@ class Claude(Adapter):
         }
         argv = [
             exe, "-p", "--output-format", "json", "--no-session-persistence",
-            "--tools", ",".join(tools), "--allowedTools", "Read,Glob,Grep",
+            "--tools", ",".join(tools),  # no blanket approval: that would allow reads outside the workspace
             "--permission-mode", "acceptEdits" if req.write else "dontAsk", "--permission-prompts", "none",
             # Ignore the user's and the repository's own hooks, plugins and MCP servers.
             "--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands",

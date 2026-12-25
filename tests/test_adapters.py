@@ -67,6 +67,9 @@ def test_claude_error_flag_beats_success_subtype():
 def test_claude_gets_no_shell(tmp_path):
     argv = Claude(Settings()).command("claude", Request("x", "p", tmp_path, write=True), tmp_path).argv
     assert argv[argv.index("--tools") + 1] == "Read,Glob,Grep,Edit,Write"
+    # Approving Read outright was seen to allow reads outside the workspace.
+    assert "--allowedTools" not in argv
+    assert argv[argv.index("--permission-prompts") + 1] == "none"
 
 
 def test_schemas_have_no_references():
