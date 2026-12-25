@@ -50,6 +50,7 @@ def final_markdown(db: DB, run, ws: Workspace, checks: list[CheckResult]) -> str
         "### Remaining minor findings\n"
         + _list(f"{f['file']}: {f['issue']} ({f['suggestion']})" for f in review["findings"]),
         f"## Requirements\n{_list(plan.requirements)}",
+        f"### Your notes, which override the requirements\n{run['notes'].strip() or '- None'}",
         "## Tasks\n| Task | Agent | Status |\n|---|---|---|\n"
         + "\n".join(f"| {t['title']} | {t['agent']} | {t['status']} |" for t in tasks),
         "## Attempts\n| Agent | Engine | Result | Seconds | Peak MB | Est. USD |\n|---|---|---|---|---|---|\n"

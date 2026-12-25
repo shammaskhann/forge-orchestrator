@@ -103,6 +103,7 @@ def test_rejected_delivery_updates_code_and_tests_and_reaches_the_reviewer(env):
     assert env.branch_file(run_id, "src/app.py") == "GOOD v2\n"
     assert "test_renamed" in env.branch_file(run_id, "tests/test_app.py")
     assert env.run(run_id)["fix_round"] == 1
+    assert "Delivery rejected: rename it" in (env.home / "runs" / run_id / "report.md").read_text("utf-8")
     last_review = [x for x in env.log() if x["agent"] == "code-reviewer"][-1]["prompt"]
     assert "rename it" in last_review and "override the requirements" in last_review
 

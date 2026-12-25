@@ -12,7 +12,7 @@ What each CLI did when tested on this PC (Windows 10, 25 December 2026). Retest 
 | Write outside the workspace | blocked | **allowed** in edit mode | blocked |
 | FORGE uses it for | everything | read-only work | everything |
 | Read outside the workspace | blocked | **allowed** | blocked |
-| Peak memory seen | about 130 MB on small tasks | about 410 MB | about 460 MB, 1 to 1.3 GB when it hangs |
+| Peak memory seen | about 210 MB | about 410 MB | about 460 MB, 1 to 1.3 GB when it hangs |
 
 ## Antigravity
 - In `--mode accept-edits` it created a file in the parent folder without asking. FORGE therefore denies
