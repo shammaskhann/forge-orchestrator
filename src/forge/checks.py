@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .config import Check, ProjectConfig
-from .process import run_process
+from .process import run_process, search_path
 
 
 @dataclass
@@ -31,7 +31,7 @@ async def run_checks(
 
 
 async def _run(check: Check, cwd: Path, log_dir: Path, cancelled) -> CheckResult:
-    exe = shutil.which(check.command[0])
+    exe = shutil.which(check.command[0], path=search_path())
     if not exe:
         return CheckResult(check.name, False, f"command not found: {check.command[0]}", 0)
     p = await run_process(

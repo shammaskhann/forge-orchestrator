@@ -26,4 +26,4 @@ line-length = 110
 extend-exclude = ["sandbox"]
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]
-ignore = ["B008"]
+ignore = ["B008", "E501"]

@@ -19,8 +19,14 @@ _ENV_KEEP = {
 }  # fmt: skip
 
 
+def search_path() -> str:
+    """PATH plus ~/.local/bin, where uv and the engines install themselves."""
+    return os.pathsep.join([os.environ.get("PATH", ""), str(Path.home() / ".local/bin")])
+
+
 def clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if k.upper() in _ENV_KEEP}
+    env = {k.upper(): v for k, v in os.environ.items() if k.upper() in _ENV_KEEP}
+    env["PATH"] = search_path()
     return env | {"PYTHONUTF8": "1", "GIT_TERMINAL_PROMPT": "0"} | (extra or {})
 
 
@@ -67,6 +73,22 @@ def is_alive(pid: int | None, started: float | None) -> bool:
         return False
 
 
+def _sample(pid: int, seen: dict[int, float]) -> int:
+    """Total memory of a process tree in bytes; remembers each member in `seen`."""
+    total = 0
+    try:
+        members = _tree(psutil.Process(pid))
+    except psutil.Error:
+        return 0
+    for p in members:
+        try:
+            total += p.memory_info().rss
+            seen[p.pid] = p.create_time()
+        except psutil.Error:
+            pass
+    return total
+
+
 async def run_process(
     argv: list[str],
     cwd: Path,
@@ -98,23 +120,17 @@ async def run_process(
         except psutil.Error:
             started = None
         try:
+            next_sample = 0.0
             while child.poll() is None:
-                total = 0
-                try:
-                    for p in _tree(psutil.Process(child.pid)):
-                        try:
-                            total += p.memory_info().rss
-                            seen[p.pid] = p.create_time()
-                        except psutil.Error:
-                            pass
-                except psutil.Error:
-                    pass
-                peak = max(peak, total)
+                # Walking the process table is slow on Windows, so sample less often than we poll.
+                if time.monotonic() >= next_sample:
+                    peak = max(peak, _sample(child.pid, seen))
+                    next_sample = time.monotonic() + 1
                 timed_out = time.monotonic() - began > timeout
                 was_cancelled = cancelled()
                 if timed_out or was_cancelled:
                     break
-                await asyncio.sleep(0.2)
+                await asyncio.sleep(0.1)
         finally:
             if child.poll() is None:
                 kill_tree(child.pid)
