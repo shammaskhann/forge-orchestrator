@@ -1,0 +1,128 @@
+"""Run child processes with a timeout, cancellation, memory tracking and full-tree kill."""
+
+import asyncio
+import os
+import subprocess
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+import psutil
+
+# Everything else in the environment (API keys, tokens) is withheld from agents and tests.
+_ENV_KEEP = {
+    "ALLUSERSPROFILE", "APPDATA", "COMMONPROGRAMFILES", "COMSPEC", "HOME", "HOMEDRIVE", "HOMEPATH", "HTTPS_PROXY",
+    "HTTP_PROXY", "LANG", "LOCALAPPDATA", "NO_PROXY", "NUMBER_OF_PROCESSORS", "OS", "PATH", "PATHEXT",
+    "PROCESSOR_ARCHITECTURE", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "SYSTEMDRIVE", "SYSTEMROOT",
+    "TEMP", "TMP", "USERDOMAIN", "USERNAME", "USERPROFILE", "WINDIR",
+}  # fmt: skip
+
+
+def clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k.upper() in _ENV_KEEP}
+    return env | {"PYTHONUTF8": "1", "GIT_TERMINAL_PROMPT": "0"} | (extra or {})
+
+
+@dataclass
+class ProcResult:
+    exit_code: int
+    stdout: str
+    stderr: str
+    timed_out: bool
+    cancelled: bool
+    peak_mb: int
+    seconds: float
+
+
+def _tree(proc: psutil.Process) -> list[psutil.Process]:
+    try:
+        return [*proc.children(recursive=True), proc]
+    except psutil.Error:
+        return []
+
+
+def kill_tree(pid: int, started: float | None = None) -> bool:
+    """Kill a process and its children. `started` guards against a reused pid."""
+    try:
+        root = psutil.Process(pid)
+        if started is not None and abs(root.create_time() - started) > 1:
+            return False
+    except psutil.Error:
+        return False
+    victims = _tree(root)
+    for p in reversed(victims):  # parent first, so it cannot start replacements
+        try:
+            p.kill()
+        except psutil.Error:
+            pass
+    psutil.wait_procs(victims, timeout=5)
+    return True
+
+
+def is_alive(pid: int | None, started: float | None) -> bool:
+    try:
+        return pid is not None and abs(psutil.Process(pid).create_time() - (started or 0)) <= 1
+    except psutil.Error:
+        return False
+
+
+async def run_process(
+    argv: list[str],
+    cwd: Path,
+    log_dir: Path,
+    *,
+    name: str = "process",
+    stdin: str = "",
+    env: dict[str, str] | None = None,
+    timeout: float = 600,
+    cancelled: Callable[[], bool] = lambda: False,
+    on_start: Callable[[int, float], None] = lambda pid, started: None,
+) -> ProcResult:
+    log_dir.mkdir(parents=True, exist_ok=True)
+    files = {k: log_dir / f"{name}.{k}" for k in ("in", "out", "err")}
+    files["in"].write_text(stdin, "utf-8", newline="\n")
+    began = time.monotonic()
+    timed_out = was_cancelled = False
+    peak = 0
+    # Files rather than pipes: no deadlocks, and output survives if FORGE itself dies.
+    with files["in"].open("rb") as i, files["out"].open("wb") as o, files["err"].open("wb") as e:
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        child = subprocess.Popen(
+            argv, cwd=cwd, stdin=i, stdout=o, stderr=e, env=clean_env(env), creationflags=flags
+        )
+        seen: dict[int, float] = {}
+        try:
+            started = psutil.Process(child.pid).create_time()
+            on_start(child.pid, started)
+        except psutil.Error:
+            started = None
+        try:
+            while child.poll() is None:
+                total = 0
+                try:
+                    for p in _tree(psutil.Process(child.pid)):
+                        try:
+                            total += p.memory_info().rss
+                            seen[p.pid] = p.create_time()
+                        except psutil.Error:
+                            pass
+                except psutil.Error:
+                    pass
+                peak = max(peak, total)
+                timed_out = time.monotonic() - began > timeout
+                was_cancelled = cancelled()
+                if timed_out or was_cancelled:
+                    break
+                await asyncio.sleep(0.2)
+        finally:
+            if child.poll() is None:
+                kill_tree(child.pid)
+            # Children that outlived their parent.
+            for pid, created in seen.items():
+                if pid != child.pid:
+                    kill_tree(pid, created)
+            child.wait()
+    out, err = (files[k].read_text("utf-8", errors="replace") for k in ("out", "err"))
+    seconds = time.monotonic() - began
+    return ProcResult(child.returncode, out, err, timed_out, was_cancelled, peak // 2**20, seconds)
