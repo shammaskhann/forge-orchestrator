@@ -22,7 +22,7 @@ from .adapters.base import ENGINE_FAULTS, Request, Result, find_json
 from .checks import CheckResult, run_checks
 from .config import ProjectConfig, Settings, home
 from .db import DB, now
-from .models import Design, Finding, Plan, Review, Stage, Status, TaskStatus, Triage
+from .models import Design, Finding, Plan, Review, Revision, Stage, Status, TaskStatus, Triage
 from .process import is_alive, kill_tree, run_process
 from .registry import load_agents, load_skills
 from .router import Router
@@ -159,10 +159,9 @@ class Orchestrator:
         with self.db.tx():
             self.db.update("approvals", asked["id"], status="rejected", comment=reason, decided_at=now())
             if asked["kind"] == "delivery":
-                self._add_fixes(
-                    run, {self._coder(run): f"The product owner rejected the delivery:\n{reason}"}
-                )
-                state = {"stage": Stage.BUILD}
+                # Later agents, the reviewer included, must see the decision. It also earns new fix rounds.
+                notes = f"{run['notes']}\nDelivery rejected: {reason}"
+                state = {"stage": Stage.REVISE, "notes": notes, "fix_round": 0}
             else:
                 state = {"stage": Stage.PLAN, "notes": f"{run['notes']}\nPlan feedback: {reason}"}
             self.db.update("workflow_runs", run_id, status=Status.RUNNING, reason="", **state)
@@ -568,6 +567,20 @@ class Orchestrator:
         for f in serious:
             line = f"- [{f.severity}] {f.file}: {f.issue}\n  Suggestion: {f.suggestion}\n"
             fixes[owner[f.area]] = fixes.get(owner[f.area], "An independent reviewer found:\n") + line
+        self._start_fixes(run, fixes)
+
+    async def _stage_revise(self, run) -> None:
+        cwd = self.workspace(run).ensure_main(run["base_sha"])
+        result, _ = await self.call(run, "cto", prompts.revise(run, self.config(run)), cwd, schema=Revision)
+        r: Revision = result.data
+        fixes = {
+            self._coder(run): r.code_instructions,
+            "test-engineer": r.test_instructions,
+            "technical-writer": r.docs_instructions,
+        }
+        fixes = {agent: text for agent, text in fixes.items() if text.strip()}
+        if not fixes:
+            raise Blocked("no change was identified for your feedback; cancel this run or start a new one")
         self._start_fixes(run, fixes)
 
     async def _stage_report(self, run) -> None:

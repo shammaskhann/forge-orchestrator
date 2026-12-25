@@ -26,7 +26,11 @@ def _list(items) -> str:
 
 
 def _request(run) -> str:
-    notes = f"\n\n# Notes from the product owner\n{run['notes'].strip()}" if run["notes"].strip() else ""
+    notes = run["notes"].strip()
+    if notes:
+        notes = (
+            f"\n\n# Notes from the product owner\nThese override the requirements and design below.\n{notes}"
+        )
     return f"# Request\n{run['request']}{notes}\n"
 
 
@@ -62,6 +66,8 @@ Read the repository, then plan this work.
 - technical-writer edits only: {", ".join(cfg.paths.docs)}.
 - Tasks that touch the same files must depend on each other.
 - Prefer packages the project already has. List any package that must be added in new_dependencies.
+- Plan secure defaults: no built-in fallback for a secret (missing or empty must be an error), no weakened
+  checks for development, and no sensitive data in logs or responses.
 - Ask an open question only when a wrong guess would waste the work. Otherwise choose a sensible
   default and state it as a requirement.
 - Acceptance criteria must be checkable by a test or by reading the code.
@@ -117,6 +123,17 @@ breaks them, give code_instructions; if a test contradicts them, give test_instr
 """
 
 
+def revise(run, cfg: ProjectConfig) -> str:
+    return f"""{_requirements(run)}{_design(run)}
+# Your task
+The work above was built and is in this directory. The product owner rejected it; the reason is the last note.
+Read the code, tests and documentation, then say exactly what each must change so that they agree again.
+- Tests are {", ".join(cfg.paths.tests)}; documentation is {", ".join(cfg.paths.docs)}; the rest is code.
+- Ask for a test that would fail if this problem came back.
+- Leave a part empty if it needs no change. Do not ask for unrelated improvements.
+"""
+
+
 def review(run, checks: list[CheckResult]) -> str:
     results = _list(f"{c.name}: {'passed' if c.passed else 'failed'}" for c in checks)
     return f"""{_requirements(run)}{_design(run)}
@@ -127,6 +144,9 @@ def review(run, checks: list[CheckResult]) -> str:
 Review the change. The full diff is in .forge-context/changes.diff; the resulting files are in this directory.
 Judge it against the requirements, not against what its author says. Cover correctness, security and tests.
 - blocker: broken, insecure or loses data. major: a requirement is unmet or a likely bug. minor: everything else.
+- A requirement or design never excuses a security flaw. If the code is insecure because the plan asked for it,
+  report it at its real severity and say that the plan is wrong. A fallback value for a signing key or password
+  is a blocker.
 - Report only problems you confirmed in the code, each with its file. An empty list is a valid result.
 - List each acceptance criterion as met or not met. Put it under not met only if you can point to the gap.
 """

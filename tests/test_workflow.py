@@ -89,12 +89,22 @@ def test_rejected_plan_is_redone_with_feedback(env):
     assert "simpler please" in env.log()[-1]["prompt"]
 
 
-def test_rejected_delivery_goes_back_to_the_developer(env):
-    env.script(backend_dev=[GOOD, {"write": {"src/app.py": "GOOD v2\n"}, "text": "x"}])
+def test_rejected_delivery_updates_code_and_tests_and_reaches_the_reviewer(env):
+    revision = {"code_instructions": "rename", "test_instructions": "cover it", "docs_instructions": ""}
+    env.script(
+        cto=[plan(task("api", "backend-dev"), task("t", "test-engineer")), {"data": revision}],
+        backend_dev=[GOOD, {"write": {"src/app.py": "GOOD v2\n"}, "text": "x"}],
+        test_engineer=[TESTS, {"write": {"tests/test_app.py": "def test_renamed(): pass\n"}, "text": "x"}],
+    )
     run_id, _ = env.to_delivery()
+    env.db.update("workflow_runs", run_id, fix_round=2)
     env.orc().reject(run_id, "rename it")
     assert env.drive(run_id) == "waiting"
     assert env.branch_file(run_id, "src/app.py") == "GOOD v2\n"
+    assert "test_renamed" in env.branch_file(run_id, "tests/test_app.py")
+    assert env.run(run_id)["fix_round"] == 1
+    last_review = [x for x in env.log() if x["agent"] == "code-reviewer"][-1]["prompt"]
+    assert "rename it" in last_review and "override the requirements" in last_review
 
 
 def test_checks_failing_before_any_change_are_reported_to_user_and_planner(env):

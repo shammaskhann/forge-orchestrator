@@ -31,6 +31,7 @@ plan -> [approve] -> design -> build -> check -> review -> report -> [approve]
 - The checks also run once before any work, so failures that were already there are named as such.
 - Dependency files can change only if the approved plan lists a new dependency.
 - The reviewer comes from a different engine than the author when one is available. The report says if not.
+- When you reject a delivery, your reason overrides the plan for every later agent, the reviewer included.
 - A run is "delivered" only after checks pass, no serious finding is open and you approve.
 
 ## After a crash

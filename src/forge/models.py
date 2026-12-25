@@ -24,6 +24,7 @@ class Stage(StrEnum):
     REVIEW = "review"
     REPORT = "report"
     DELIVERY = "delivery"
+    REVISE = "revise"  # after the user rejected a delivery
 
 
 class TaskStatus(StrEnum):
@@ -108,3 +109,9 @@ class Triage(Answer):
     environment_problem: bool = Field(description="True only if no change to code or tests can fix this")
     code_instructions: str = Field(description="What to change in the code, or empty")
     test_instructions: str = Field(description="What to change in the tests, or empty")
+
+
+class Revision(Answer):
+    code_instructions: str = Field(description="What to change in the code, or empty")
+    test_instructions: str = Field(description="What to change or add in the tests, or empty")
+    docs_instructions: str = Field(description="What to change in the documentation, or empty")
