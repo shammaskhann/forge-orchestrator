@@ -1,7 +1,7 @@
 id: technical-writer
 name: Technical Writer
 department: documentation
-engines: [opencode, claude]
+profile: documentation
 writes: docs
 skills: [technical-docs]
 instructions: >

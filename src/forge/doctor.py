@@ -1,25 +1,21 @@
 """Find out which engines are ready."""
 
 import asyncio
-import tempfile
-from pathlib import Path
 
 from .adapters import Adapter, all_adapters
 from .config import Settings
-from .process import run_process
 
 
 async def _one(a: Adapter) -> dict:
     exe, result = a.executable(), {"name": a.name, "model": a.model or "default"}
     if not a.config.enabled or not exe:
         return result | {"ready": False, "detail": "disabled" if exe else "not installed"}
-    args = a.status_command()
-    if not args:
-        return result | {"ready": True, "detail": "no sign-in needed"}
-    with tempfile.TemporaryDirectory() as tmp:
-        p = await run_process([exe, *args], Path(tmp), Path(tmp) / "log", timeout=45)
-    good = a.signed_in(p)
-    return result | {"ready": good, "detail": "signed in" if good else "not signed in"}
+    health = await a.health_check()
+    if health.healthy:
+        detail = "signed in" if health.authenticated else "no sign-in needed"
+    else:
+        detail = health.error.message
+    return result | {"ready": health.healthy, "detail": detail}
 
 
 def engine_status(settings: Settings) -> list[dict]:

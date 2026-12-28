@@ -1,7 +1,7 @@
 id: frontend-dev
 name: Frontend Developer
 department: engineering
-engines: [claude, opencode]
+profile: code_implementation
 writes: code
 skills: [api-design, debugging]
 timeout_minutes: 30

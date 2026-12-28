@@ -13,7 +13,14 @@ plan -> [approve] -> design -> build -> check -> review -> report -> [approve]
 | `engine.py` | The state machine, retries, approvals, crash recovery |
 | `db.py` | SQLite, the only record of state |
 | `scheduler.py` | Task order, agent limit, memory gate |
-| `router.py` | Engine choice, fallback, quota cooldown |
+| `contract.py` | The versioned request, result and event types between FORGE and every engine |
+| `execution.py` | One piece of agent work from request to accepted result; joins everything below |
+| `context.py`, `envelope.py` | Choose what an agent is sent, keep secrets out, write the task and the handoff |
+| `router.py` | Engine choice per kind of work, and why an engine is skipped |
+| `policy.py` | What to do after a failure: repair, retry, switch engine or stop |
+| `validate.py` | Gates G1 to G6: process, format, scope, evidence, tests, acceptance |
+| `telemetry.py` | Every attempt's events, usage, gates and decisions in SQLite |
+| `bench.py`, `benchmark/` | Fixed tasks for comparing engines; see [BENCHMARK.md](BENCHMARK.md) |
 | `adapters/` | One file per engine: build the command, read the answer |
 | `process.py` | Run a child process with timeout, cancel, watchdog, full-tree kill and a trimmed environment |
 | `workspace.py` | Worktrees, path rules, commits, merges |
@@ -34,6 +41,28 @@ plan -> [approve] -> design -> build -> check -> review -> report -> [approve]
 - When you reject a delivery, your reason overrides the plan for every later agent, the reviewer included.
 - A run is "delivered" only after checks pass, no serious finding is open and you approve.
 
+## One attempt
+
+```
+request -> route -> wait for a slot and memory -> run engine -> collect real diff -> gates -> accept
+              ^                                                                        |
+              +------ repair, retry or switch engine; reset the worktree first <-------+
+```
+
+- The engine's exit code and claims are never enough. FORGE reads the diff itself and runs the gates.
+- A wrong format gets one repair that sends back only the problem and the previous answer. Work outside the role, or
+  no work, gets one more try with the reason. Missing programs and sign-in problems are never retried.
+- Changes from a failed attempt are saved as a patch and undone before anything runs again.
+- Unknown token counts stay unknown. FORGE never fills them with a guess or a zero.
+- Settings for limits, retries, routing and context size are in `config.py`; put changes in `~/.forge/config.yaml`.
+
+## Agent context
+
+Each prompt holds the task, the acceptance criteria, the agreed design, a list of the project's files, and the small
+files that clearly matter. Larger files are pointed to. `.env` files, keys and credential files are never included,
+and obvious credentials inside other files are masked. This is a safety net, not a guarantee. The manifest of what was
+sent (without contents) is saved with the run as `context-*.json`.
+
 ## After a crash
 
 `forge resume` stops any agent left running, merges work that was already committed, saves the interrupted
@@ -48,12 +77,14 @@ again with the commands registered now. The cause may be gone, and repeating the
 |---|---|---|
 | Gemini CLI | Antigravity CLI | Gemini CLI stopped serving Google AI Pro accounts in June 2026 |
 | LangGraph, SQLAlchemy, Alembic | Plain Python, `sqlite3`, numbered SQL files | State lives in one place; one local process needs no more |
-| WSL2 | Native Windows | A WSL2 VM would take much of 8 GB |
+| WSL2 with 6 GB, on a 16 GB PC | Native Windows, sized for 8 GB | This PC has 8 GB; a WSL2 VM would take most of it |
+| OpenCode SDK or server | `opencode run` with its JSON event stream | It gives start, output, end and cancel without a server that stays in memory |
+| Engine names `claude-code`, `gemini-cli` | `claude`, `antigravity` | Same roles; existing settings and history keep working |
 | 12 agents | 8 agents | QA management and test execution are code, not models |
 
 ## Adding an engine
 
-Subclass `Adapter` in `adapters/`, add it to `all_adapters`, and list it in the agents that may use it. Test first
+Subclass `Adapter` in `adapters/`, add it to `all_adapters` and to `Engine` in `config.py`, then use it in a routing profile. Test first
 that the engine can be kept away from the shell and inside the workspace. If it can't, leave `can_write = False`.
 
 ## The app window

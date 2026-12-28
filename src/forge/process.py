@@ -1,6 +1,7 @@
 """Run child processes with a timeout, cancellation, memory tracking and full-tree kill."""
 
 import asyncio
+import ctypes
 import os
 import subprocess
 import time
@@ -17,6 +18,13 @@ _ENV_KEEP = {
     "PROCESSOR_ARCHITECTURE", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "SYSTEMDRIVE", "SYSTEMROOT",
     "TEMP", "TMP", "USERDOMAIN", "USERNAME", "USERPROFILE", "WINDIR",
 }  # fmt: skip
+
+
+# Parsers need the final events only; the whole output stays on disk, itself capped.
+STDOUT_KEPT = 8 * 2**20
+STDERR_KEPT = 64 * 2**10
+MAX_LOG_BYTES = 200 * 2**20
+OUTPUT_LIMIT = "output limit"  # ProcResult.ended when the log cap stopped the process
 
 
 def search_path() -> str:
@@ -39,7 +47,7 @@ class ProcResult:
     cancelled: bool
     peak_mb: int
     seconds: float
-    ended: str | None = None  # set when `watch` stopped the process
+    ended: str | None = None  # why `watch` or the log cap stopped the process
 
 
 def _tree(proc: psutil.Process) -> list[psutil.Process]:
@@ -90,6 +98,48 @@ def _sample(pid: int, seen: dict[int, float]) -> int:
     return total
 
 
+def _job(child: subprocess.Popen):
+    """A Windows job holding the child and everything it starts, even once their parents are gone.
+
+    Closing the handle does not kill them, so agents still survive FORGE itself dying.
+    """
+    if os.name != "nt":
+        return None
+    from ctypes import wintypes
+
+    k = ctypes.WinDLL("kernel32")
+    k.CreateJobObjectW.restype = wintypes.HANDLE
+    k.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    k.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    k.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    job = k.CreateJobObjectW(None, None)
+    if not job:
+        return None
+    if not k.AssignProcessToJobObject(job, int(child._handle)):
+        k.CloseHandle(job)
+        return None
+    return k, job
+
+
+def _end_job(job) -> None:
+    if job:
+        k, handle = job
+        k.TerminateJobObject(handle, 1)
+        k.CloseHandle(handle)
+
+
+def _tail(path: Path, limit: int) -> str:
+    """The last `limit` bytes of a log, starting at a whole line."""
+    size = path.stat().st_size
+    with path.open("rb") as f:
+        f.seek(max(0, size - limit))
+        data = f.read(limit)
+    if size > limit:
+        data = data[data.find(b"\n") + 1 :]  # nothing found: keep it all
+    return data.decode("utf-8", errors="replace").replace("\r\n", "\n")
+
+
 async def run_process(
     argv: list[str],
     cwd: Path,
@@ -102,8 +152,13 @@ async def run_process(
     cancelled: Callable[[], bool] = lambda: False,
     on_start: Callable[[int, float], None] = lambda pid, started: None,
     watch: Callable[[Path, float], str | None] = lambda output, idle: None,
+    on_output: Callable[[int], None] = lambda total: None,
+    max_log_bytes: int = MAX_LOG_BYTES,
 ) -> ProcResult:
-    """`watch(output_file, seconds_since_last_output)` may return a reason to stop the process early."""
+    """`watch(output_file, seconds_since_last_output)` may return a reason to stop the process early.
+
+    `on_output(bytes_so_far)` is called at most once a second, when stdout has grown.
+    """
     log_dir.mkdir(parents=True, exist_ok=True)
     files = {k: log_dir / f"{name}.{k}" for k in ("in", "out", "err")}
     files["in"].write_text(stdin, "utf-8", newline="\n")
@@ -116,13 +171,14 @@ async def run_process(
         child = subprocess.Popen(
             argv, cwd=cwd, stdin=i, stdout=o, stderr=e, env=clean_env(env), creationflags=flags
         )
+        job = _job(child)
         seen: dict[int, float] = {}
         try:
-            started = psutil.Process(child.pid).create_time()
+            try:
+                started = psutil.Process(child.pid).create_time()
+            except psutil.Error:
+                started = time.time()  # already gone; it was spawned a moment ago
             on_start(child.pid, started)
-        except psutil.Error:
-            started = None
-        try:
             next_sample, size, grew = 0.0, 0, began
             while child.poll() is None:
                 # Walking the process table is slow on Windows, so sample less often than we poll.
@@ -131,7 +187,10 @@ async def run_process(
                     next_sample = time.monotonic() + 1
                     if (new := files["out"].stat().st_size) != size:
                         size, grew = new, time.monotonic()
+                        on_output(size)
                     ended = watch(files["out"], time.monotonic() - grew)
+                    if size + files["err"].stat().st_size > max_log_bytes:
+                        ended = OUTPUT_LIMIT
                 timed_out = time.monotonic() - began > timeout
                 was_cancelled = cancelled()
                 if timed_out or was_cancelled or ended:
@@ -144,7 +203,10 @@ async def run_process(
             for pid, created in seen.items():
                 if pid != child.pid:
                     kill_tree(pid, created)
+            _end_job(job)
             child.wait()
-    out, err = (files[k].read_text("utf-8", errors="replace") for k in ("out", "err"))
+    out, err = _tail(files["out"], STDOUT_KEPT), _tail(files["err"], STDERR_KEPT)
+    if ended == OUTPUT_LIMIT:
+        err += f"\nforge: stopped, the process wrote more than {max_log_bytes // 2**20} MB of output"
     seconds = time.monotonic() - began
     return ProcResult(child.returncode, out, err, timed_out, was_cancelled, peak // 2**20, seconds, ended)

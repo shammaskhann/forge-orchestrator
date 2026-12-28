@@ -1,19 +1,21 @@
 """Load agent definitions (agents/*.yaml) and skills (skills/*/SKILL.md)."""
 
 import re
+from pathlib import Path
 from typing import Literal
 
 import yaml
 from pydantic import Field
 
-from .config import ROOT, Strict
+from .config import ROOT, Settings, Strict, load_settings
 
 
 class Agent(Strict):
     id: str
     name: str
     department: str
-    engines: list[str] = Field(min_length=1)
+    profile: str
+    engines: list[str] = Field(min_length=1)  # filled from the routing profile
     writes: Literal["code", "tests", "docs"] | None = None
     skills: list[str] = []
     timeout_minutes: int = 20
@@ -39,10 +41,21 @@ def load_skills() -> dict[str, Skill]:
     return skills
 
 
-def load_agents() -> dict[str, Agent]:
+def load_agent(path: Path, profiles: dict) -> Agent:
+    """An agent file names a profile; the engines come from settings, so users can reorder them."""
+    raw = yaml.safe_load(path.read_text("utf-8"))
+    if "engines" in raw:
+        raise ValueError(f"{path}: use `profile:`; engine order belongs in routing.profiles")
+    if (profile := profiles.get(raw.get("profile"))) is None:
+        raise ValueError(f"{path}: unknown routing profile {raw.get('profile')!r}")
+    return Agent.model_validate(raw | {"engines": profile.engines})
+
+
+def load_agents(settings: Settings | None = None) -> dict[str, Agent]:
+    profiles = (settings or load_settings()).routing.profiles
     skills, agents = load_skills(), {}
     for path in sorted((ROOT / "agents").glob("*.yaml")):
-        agent = Agent.model_validate(yaml.safe_load(path.read_text("utf-8")))
+        agent = load_agent(path, profiles)
         if agent.id != path.stem:
             raise ValueError(f"{path}: id must match the file name")
         if missing := set(agent.skills) - set(skills):

@@ -2,9 +2,10 @@
 
 import os
 from pathlib import Path
+from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -24,19 +25,84 @@ class EngineSettings(Strict):
     model: str | None = None
 
 
+# Antigravity stands where Gemini CLI would: Gemini CLI no longer serves Google AI Pro accounts.
+Engine = Literal["claude", "antigravity", "opencode"]
+ProfileName = Literal[
+    "planning", "code_implementation", "repository_analysis", "review", "documentation", "test_writing"
+]
+
+
+class Profile(Strict):
+    """Which engines do one kind of work, best first."""
+
+    preferred: Engine
+    fallback: list[Engine] = []
+
+    @property
+    def engines(self) -> list[str]:
+        return list(dict.fromkeys([self.preferred, *self.fallback]))
+
+
+# Running tests is not listed: that is FORGE's own check runner ("native"), not an engine.
+DEFAULT_PROFILES = {
+    "planning": Profile(preferred="claude", fallback=["antigravity"]),
+    "code_implementation": Profile(preferred="claude", fallback=["opencode"]),
+    "repository_analysis": Profile(preferred="antigravity", fallback=["claude"]),
+    "review": Profile(preferred="antigravity", fallback=["claude"]),
+    "documentation": Profile(preferred="opencode", fallback=["claude"]),
+    "test_writing": Profile(preferred="opencode", fallback=["claude"]),
+}
+
+
+class Routing(Strict):
+    profiles: dict[ProfileName, Profile] = Field(default_factory=lambda: dict(DEFAULT_PROFILES))
+
+    @field_validator("profiles")
+    @classmethod
+    def _keep_the_rest(cls, chosen: dict) -> dict:
+        """A config file that overrides one profile still gets all the others."""
+        return DEFAULT_PROFILES | chosen
+
+
+class RetrySettings(Strict):
+    """Limits for policy.decide. Attempts count per engine, the first one included."""
+
+    max_attempts: int = Field(2, ge=1)
+    transient_network: bool = True
+    rate_limits: bool = True
+    malformed_output: int = Field(1, ge=0)
+    timeout: int = Field(1, ge=0)
+    max_backoff_seconds: float = Field(120, ge=0)
+
+
+# Peak memory seen per engine on this PC (docs/ENGINES.md). A hung OpenCode can reach 1.3 GB.
+ENGINE_PEAK_MB = {"claude": 210, "antigravity": 410, "opencode": 460}
+
+
 class Settings(Strict):
+    # Sized for this PC: 8 GB RAM, native Windows. The plan's 16 GB and WSL2 values are not used.
     max_coding_agents: int = Field(1, ge=1)
-    min_free_mb: int = Field(1000, ge=0)
+    max_light_workers: int = Field(1, ge=1)  # agents that only write docs or tests
+    max_heavy_checks: int = Field(1, ge=1)  # builds and test runs
+    min_free_mb: int = Field(1000, ge=0)  # 0 turns memory waiting off
+    memory_reserve_mb: int = Field(300, ge=0)  # kept free on top of what an engine is expected to use
+    engine_memory_mb: dict[Engine, int] = {}
     memory_poll_seconds: float = 5
+    routing: Routing = Field(default_factory=Routing)
+    retry: RetrySettings = Field(default_factory=RetrySettings)
     max_fix_rounds: int = Field(2, ge=0)
     max_turns: int = 60
+    context_budget_tokens: int = Field(8000, ge=0)  # repository text put in one prompt, estimated
     quota_cooldown_minutes: int = 30
-    engines: dict[str, EngineSettings] = {}
+    engines: dict[Engine, EngineSettings] = {}
     # Free models may retain or train on prompts, so only reviewed ones may be used.
     opencode_model_allowlist: list[str] = ["opencode/deepseek-v4.1-flash-free", "opencode/hy4-flash-free"]
 
     def engine(self, name: str) -> EngineSettings:
         return self.engines.get(name) or EngineSettings()
+
+    def expected_mb(self, engine: str) -> int:
+        return self.engine_memory_mb.get(engine, ENGINE_PEAK_MB.get(engine, 0))
 
 
 class Check(Strict):

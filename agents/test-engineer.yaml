@@ -1,7 +1,7 @@
 id: test-engineer
 name: Test Engineer
 department: quality
-engines: [opencode, claude]
+profile: test_writing
 writes: tests
 skills: [test-design]
 instructions: >

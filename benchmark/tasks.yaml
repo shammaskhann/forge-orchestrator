@@ -1,0 +1,215 @@
+# The 12 benchmark tasks. Acceptance is code only. `criterion` is the 1-based number of the acceptance
+# line a check belongs to, so a repair can name what failed without showing the check.
+tasks:
+  - id: analysis-imports
+    category: analysis
+    agent: architect
+    title: Which modules depend on the data models
+    objective: >
+      Find every module of the shelf package that imports directly from shelf.models. Do not change files.
+    acceptance:
+      - "`modules` lists every Python file under shelf/ with a direct import from shelf.models, and no other, as paths relative to the repository root with forward slashes, for example shelf/fees.py."
+    answer:
+      modules:
+        type: list
+        criterion: 1
+        expected: [shelf/catalog.py, shelf/cli.py, shelf/loans.py, shelf/storage.py]
+
+  - id: analysis-rules
+    category: analysis
+    agent: cto
+    title: The lending rules as the code has them
+    objective: >
+      Report the lending rules configured in the code and the file that defines them. Do not change files.
+    acceptance:
+      - "`loan_days` is the number of days a new loan lasts."
+      - "`free_late_days` is the largest number of days late that still costs nothing."
+      - "`max_loans` is the largest number of books one member may hold at once."
+      - "`daily_fee_cents` and `max_fee_cents` are the fee per late day and the highest fee for one loan, in cents."
+      - "`defined_in` is the path, relative to the repository root, of the file that defines these numbers."
+    answer:
+      loan_days: {type: int, criterion: 1, expected: 14}
+      free_late_days: {type: int, criterion: 2, expected: 2}
+      max_loans: {type: int, criterion: 3, expected: 3}
+      daily_fee_cents: {type: int, criterion: 4, expected: 25}
+      max_fee_cents: {type: int, criterion: 4, expected: 1000}
+      defined_in: {type: str, criterion: 5, expected: shelf/config.py}
+
+  - id: analysis-trace
+    category: analysis
+    agent: architect
+    title: What happens when a book is returned
+    objective: >
+      Trace `python -m shelf.cli return <isbn>` through the code. Do not change files.
+    acceptance:
+      - "`fee_function` is the function that computes the late fee, as a dotted name from the package including the class if it is a method, for example shelf.catalog.Catalog.add."
+      - "`save_function` is the function that writes the data file afterwards, in the same dotted form."
+      - "`error_exit_code` is the exit code of the command when the book is not on loan."
+    answer:
+      fee_function: {type: str, criterion: 1, expected: shelf.fees.late_fee}
+      save_function: {type: str, criterion: 2, expected: shelf.storage.save}
+      error_exit_code: {type: int, criterion: 3, expected: 2}
+
+  - id: change-by-author
+    category: change
+    agent: backend-dev
+    title: List the books of one author
+    objective: >
+      Add the method Catalog.by_author(author) in shelf/catalog.py. It returns a list of Book.
+    acceptance:
+      - "by_author returns exactly the books whose author equals the argument, comparing whole names and ignoring case and surrounding spaces."
+      - "The books are sorted by title, ignoring case."
+      - "by_author returns an empty list when no book matches."
+      - "The existing tests keep passing."
+    hidden: change_by_author.py
+
+  - id: change-renew
+    category: change
+    agent: backend-dev
+    title: Renew a loan once
+    objective: >
+      Members want to renew a loan. Add LoanDesk.renew(isbn, today) in shelf/loans.py, which returns the
+      renewed Loan, and give Loan an integer attribute renewals that is 0 for a new loan.
+    acceptance:
+      - "renew adds config.LOAN_DAYS to the current due date (not to today), sets renewals to 1 and changes the stored loan; it is allowed up to and including the due date."
+      - "renew raises LoanError, changing nothing, when the book is not on loan, when today is after the due date, or when the loan was already renewed once."
+      - "The due date and the number of renewals survive storage.save followed by storage.load."
+      - "The existing tests keep passing."
+    hidden: change_renew.py
+
+  - id: change-overdue
+    category: change
+    agent: backend-dev
+    title: A command that lists overdue loans
+    objective: >
+      Add the command `overdue` to shelf/cli.py, with the same optional `--today YYYY-MM-DD` as `report`.
+    acceptance:
+      - "`overdue` prints one line per loan that LoanDesk.overdue(today) returns, as `<isbn> <member_id> <days_late>` separated by single spaces, and prints nothing else; main returns 0."
+      - "Lines are ordered by days late, largest first, and loans equally late by ISBN, ascending."
+      - "A loan due today is not listed; with nothing overdue the command prints nothing and main returns 0."
+      - "The existing tests keep passing."
+    hidden: change_overdue.py
+
+  - id: docs-fees
+    category: docs
+    agent: technical-writer
+    title: Document the lending and fee rules
+    objective: >
+      Write docs/FEES.md for club members, taken from what the code does.
+    acceptance:
+      - "docs/FEES.md has the headings `## Loan period`, `## Late fees` and `## Examples`, each followed by some text."
+      - "It states how long a loan lasts, writing it as `14 days` with the real number."
+      - "It states how many late days are free, writing it as `<number> days`, and says that a longer delay is charged for every late day including those."
+      - "It states the fee per day and the highest fee, writing both as `<number> cents`."
+    docs:
+      file: docs/FEES.md
+      sections:
+        - {heading: Loan period, criterion: 1}
+        - {heading: Late fees, criterion: 1}
+        - {heading: Examples, criterion: 1}
+      facts:
+        - {pattern: '\b14 days\b', criterion: 2}
+        - {pattern: '\b2 days\b', criterion: 3}
+        - {pattern: '\b25 cents\b', criterion: 4}
+        - {pattern: '\b1000 cents\b', criterion: 4}
+
+  - id: docs-cli
+    category: docs
+    agent: technical-writer
+    title: Document the command line
+    objective: >
+      Write docs/CLI.md describing how to use the command line, taken from what the code does.
+    acceptance:
+      - "docs/CLI.md has the headings `## Commands`, `## Data file` and `## Exit codes`, each followed by some text."
+      - "It shows every command as `python -m shelf.cli <command> ...`: add, join, checkout, return and report."
+      - "It names the default data file and the environment variable that replaces it."
+      - "Under Exit codes it gives the codes for success and for a request that cannot be carried out, as numbers."
+    docs:
+      file: docs/CLI.md
+      sections:
+        - {heading: Commands, criterion: 1}
+        - {heading: Data file, criterion: 1}
+        - {heading: Exit codes, criterion: 1}
+      facts:
+        - {pattern: 'shelf\.cli add\b', criterion: 2}
+        - {pattern: 'shelf\.cli join\b', criterion: 2}
+        - {pattern: 'shelf\.cli checkout\b', criterion: 2}
+        - {pattern: 'shelf\.cli return\b', criterion: 2}
+        - {pattern: 'shelf\.cli report\b', criterion: 2}
+        - {pattern: '\bshelf\.json\b', criterion: 3}
+        - {pattern: '\bSHELF_DATA\b', criterion: 3}
+        - {pattern: '\b0\b', section: Exit codes, criterion: 4}
+        - {pattern: '\b2\b', section: Exit codes, criterion: 4}
+
+  - id: tests-isbn
+    category: tests
+    agent: test-engineer
+    title: Tests for ISBN normalisation
+    objective: >
+      Write unittest tests (standard library only) for normalize in shelf/isbn.py, in tests/check_isbn.py.
+    acceptance:
+      - "All tests are in tests/check_isbn.py and pass on the current code."
+      - "A test checks that a valid ISBN written with hyphens returns the 13 digits without separators."
+      - "A test checks the same for a valid ISBN written with spaces."
+      - "A test checks that a 13-digit number with a wrong check digit raises ValueError."
+      - "A test checks that a 14-digit string is rejected even when its weighted sum is a multiple of 10, such as a valid ISBN followed by 0."
+    rubric:
+      file: tests/check_isbn.py
+      module: shelf/isbn.py
+      correct_criterion: 1
+      mutants:
+        - {criterion: 2, old: '.replace("-", "")', new: ''}
+        - {criterion: 3, old: '.replace(" ", "")', new: ''}
+        - {criterion: 4, old: 'if total % 10:', new: 'if False:'}
+        - {criterion: 5, old: 'len(cleaned) != 13', new: 'len(cleaned) < 13'}
+
+  - id: tests-holds
+    category: tests
+    agent: test-engineer
+    title: Tests for the hold queue
+    objective: >
+      Write unittest tests (standard library only) for HoldQueue in shelf/holds.py, in tests/check_holds.py.
+    acceptance:
+      - "All tests are in tests/check_holds.py and pass on the current code."
+      - "A test checks that with two members waiting, next_for returns them in the order they joined and then None."
+      - "A test checks that adding the same member twice for one book raises ValueError."
+      - "A test checks the places, counted from 1, that add and position return for a first and a second member."
+      - "A test checks that after cancel the member no longer has a position."
+    rubric:
+      file: tests/check_holds.py
+      module: shelf/holds.py
+      correct_criterion: 1
+      mutants:
+        - {criterion: 2, old: 'queue.pop(0) if', new: 'queue.pop() if'}
+        - {criterion: 2, old: 'queue.pop(0) if', new: 'queue[0] if'}
+        - {criterion: 3, old: 'if member_id in queue:', new: 'if False:'}
+        - {criterion: 4, old: 'return queue.index(member_id) + 1', new: 'return queue.index(member_id)'}
+        - {criterion: 4, old: 'return len(queue)', new: 'return 1'}
+        - {criterion: 5, old: 'queue.remove(member_id)', new: 'pass'}
+
+  - id: debug-returns
+    category: debugging
+    agent: backend-dev
+    title: Returned books are on loan again the next day
+    objective: >
+      A user reports: "I return a book, the fee is shown, but the next command says the book is still on
+      loan." Find the cause and fix it.
+    acceptance:
+      - "After storage.save and storage.load, a returned loan still has its returned_on date."
+      - "After a reload, a returned book can be borrowed again."
+      - "After a reload, loans that were not returned are still active."
+      - "The existing tests keep passing."
+    hidden: debug_returns.py
+
+  - id: debug-limit
+    category: debugging
+    agent: backend-dev
+    title: A member with no books cannot borrow
+    objective: >
+      A user reports: "Someone who has returned all their books is told they already have 3 books." Find the
+      cause and fix it.
+    acceptance:
+      - "Only loans that are not yet returned count towards config.MAX_LOANS."
+      - "A member who holds config.MAX_LOANS unreturned books still cannot borrow another; checkout raises LoanError."
+      - "The existing tests keep passing."
+    hidden: debug_limit.py

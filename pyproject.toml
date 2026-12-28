@@ -3,7 +3,7 @@ name = "forge"
 version = "0.1.0"
 description = "Local orchestrator that runs AI coding agents through a controlled engineering workflow"
 requires-python = ">=3.12"
-dependencies = ["typer>=0.12", "rich>=13", "pydantic>=2.7", "pyyaml>=6", "psutil>=5.9"]
+dependencies = ["typer>=0.12", "rich>=13", "pydantic>=2.12", "pyyaml>=6", "psutil>=5.9"]
 
 [project.scripts]
 forge = "forge.cli:main"

@@ -1,6 +1,7 @@
 """Read-only JSON views of the database for the app window."""
 
 import json
+import re
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -10,10 +11,69 @@ from .db import DB
 from .engine import Orchestrator
 from .models import Status
 from .process import is_alive
+from .report import PROBLEMS
 from .scheduler import free_mb
+from .telemetry import RunRepository
 from .workspace import GitError, git
 
 STARTING_SECONDS = 20  # a new worker needs a moment before it claims its run
+
+PROFILES = {
+    "planning": "Planning and design",
+    "code_implementation": "Writing code",
+    "repository_analysis": "Reading the repository",
+    "review": "Review",
+    "documentation": "Documentation",
+    "test_writing": "Writing tests",
+}
+
+
+def outcome(status: str, error_kind: str | None) -> str:
+    """How one attempt ended, in plain words."""
+    if status == "running":
+        return "working"
+    if status in ("succeeded", "interrupted"):
+        return status
+    return PROBLEMS.get(error_kind, "failed")
+
+
+def next_step(decision: str | None) -> str:
+    """The stored decision without its leading action word, which means nothing to a reader."""
+    return re.sub(r"^(retry|repair|feedback|fallback|stop):\s*", "", decision or "")
+
+
+def _tokens(usage: dict) -> dict | None:
+    """None when nothing was reported: unknown is not zero. Old rows used the provider's names."""
+    cached = usage.get("cached_tokens", usage.get("cache_read_input_tokens"))
+    counts = {"in": usage.get("input_tokens"), "out": usage.get("output_tokens"), "cached": cached}
+    if all(v is None for v in counts.values()):
+        return None
+    return counts | {"estimated": usage.get("usage_source") == "estimated"}
+
+
+def metrics(db: DB, run_id: str | None) -> dict:
+    """RunRepository.metrics with the time lost listed under plain words."""
+    data = RunRepository(db).metrics(run_id)
+    for summary in (data["overall"], *data["engines"].values()):
+        lost = summary.pop("seconds_by_error")
+        summary["lost"] = {PROBLEMS.get(kind, "failed"): seconds for kind, seconds in lost.items()}
+    return data
+
+
+def routing(orc: Orchestrator) -> list[dict]:
+    """Which engines would do each kind of work now, and why any would be skipped."""
+    work: dict[tuple, list] = {}
+    for agent in orc.agents.values():
+        work.setdefault((agent.profile, agent.writes), []).append(agent)
+    order = list(PROFILES)
+    return [
+        {
+            "work": PROFILES.get(profile, profile),
+            "agents": [a.name for a in agents],
+            "engines": [vars(c) for c in orc.router.explain(agents[0])],
+        }
+        for (profile, _), agents in sorted(work.items(), key=lambda item: order.index(item[0][0]))
+    ]
 
 
 def _age(stamp: str) -> float:
@@ -28,11 +88,12 @@ def _status(r) -> str:
 
 
 def _plan_usage(db: DB) -> dict | None:
-    row = db.one("SELECT usage FROM agent_runs WHERE usage LIKE '%plan_five_hour%' ORDER BY id DESC LIMIT 1")
+    row = db.one("SELECT usage FROM agent_runs WHERE usage LIKE '%five_hour%' ORDER BY id DESC LIMIT 1")
     if row is None:
         return None
     usage = json.loads(row["usage"])
-    return {"five_hour": usage.get("plan_five_hour"), "seven_day": usage.get("plan_seven_day")}
+    quota = usage.get("quota") or {}  # rows from before the shared contract have flat keys
+    return {k: quota.get(k, usage.get(f"plan_{k}")) for k in ("five_hour", "seven_day")}
 
 
 def state(db: DB, orc: Orchestrator) -> dict:
@@ -63,7 +124,8 @@ def _attempt(r) -> dict:
     steps = read_activity(r["engine"], r["log_dir"], 1) if r["status"] == "running" else []
     return {
         "id": r["id"], "task": r["task_id"], "stage": r["stage"], "agent": r["agent"], "engine": r["engine"],
-        "status": r["status"], "error_kind": r["error_kind"], "error": (r["error"] or "")[:600],
+        "status": r["status"], "outcome": outcome(r["status"], r["error_kind"]),
+        "error": (r["error"] or "")[:600], "next": next_step(r["decision"])[:300], "tokens": _tokens(usage),
         "seconds": round((end - datetime.fromisoformat(r["started_at"])).total_seconds()),
         "peak_mb": r["peak_mb"], "usd": usage.get("estimated_usd"),
         "files": json.loads(r["changed_files"] or "[]"), "now": steps[0] if steps else None,

@@ -14,40 +14,28 @@ from datetime import datetime
 from pathlib import Path
 
 import psutil
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 
 from . import prompts, report
 from .adapters import Adapter, all_adapters
 from .adapters.antigravity import write_context
-from .adapters.base import ENGINE_FAULTS, Request, Result, find_json
 from .checks import CheckResult, run_checks
 from .config import ProjectConfig, Settings, home
+from .context import ContextPackager, manifest, references, repo_map
+from .contract import ContextPack, Handoff, SkillReference, sha256
 from .db import DB, now
+from .envelope import handoff_from
+from .execution import Assignment, Blocked, Cancelled, ExecutionService, ForgeError, Outcome
 from .models import Design, Finding, Plan, Review, Revision, Stage, Status, TaskStatus, Triage
-from .process import is_alive, kill_tree, run_process
+from .process import is_alive, kill_tree
 from .projects import with_usual_tests
 from .registry import load_agents, load_skills
 from .router import Router
-from .scheduler import MemoryGate, run_graph
-from .workspace import GitError, MergeConflict, Workspace, git, head, snapshot, violations
+from .scheduler import MemoryGate, ResourceGuard, run_graph
+from .validate import check_acceptance, check_tests
+from .workspace import GitError, MergeConflict, Workspace, git, head
 
 CODE_AGENTS = ("backend-dev", "frontend-dev", "database-engineer")
-
-
-class ForgeError(RuntimeError):
-    """A problem to show to the user as is."""
-
-
-class Blocked(ForgeError):
-    """The run cannot continue without the user."""
-
-
-class Cancelled(Exception):
-    pass
-
-
-class Rejected(Exception):
-    """An answer FORGE does not accept; the message is feedback for the next attempt."""
 
 
 class Orchestrator:
@@ -60,9 +48,10 @@ class Orchestrator:
         gate: MemoryGate | None = None,
     ):
         self.db, self.settings, self.say = db, settings, say
-        self.agents, self.skills = load_agents(), load_skills()
+        self.agents, self.skills = load_agents(settings), load_skills()
         self.router = Router(db, adapters or all_adapters(settings), settings.quota_cooldown_minutes)
-        self.gate = gate or MemoryGate(settings.min_free_mb, settings.memory_poll_seconds)
+        self.guard = ResourceGuard(settings, gate)
+        self.service = ExecutionService(db, settings, self.router, self.guard)
 
     # ---- run records -------------------------------------------------------------------------
 
@@ -273,7 +262,15 @@ class Orchestrator:
         for r in self.db.all("SELECT * FROM agent_runs WHERE run_id = ? AND status = 'running'", run_id):
             if r["pid"]:
                 kill_tree(r["pid"], r["pid_started"])
-            self.db.update("agent_runs", r["id"], status="interrupted", ended_at=now())
+            self.db.update(
+                "agent_runs",
+                r["id"],
+                status="interrupted",
+                state="cancelled",
+                error_kind="cancelled",
+                error="FORGE stopped while this was running",
+                ended_at=now(),
+            )
         for t in self.db.all("SELECT * FROM tasks WHERE run_id = ? AND status = 'running'", run_id):
             ws.ensure_main(run["base_sha"])
             if ws.committed(t["key"], t["base_sha"]):
@@ -313,108 +310,49 @@ class Orchestrator:
         schema: type[BaseModel] | None = None,
         task=None,
         avoid: set[str] = frozenset(),
-        accept: Callable[[Result], list[str] | None] = lambda r: None,
-        undo: Callable[[], None] = lambda: None,
-    ) -> tuple[Result, str]:
-        """Try each usable engine, twice when feedback could help. Every try is its own agent_run."""
-        agent, run_id = self.agents[agent_id], run["id"]
-        engines, skipped = self.router.candidates(agent, avoid)
-        problems, base = list(skipped), prompts.role(agent, self.skills) + prompt
+        pack: ContextPack | None = None,
+        save_partial: Callable[[], None] = lambda: None,
+    ) -> Outcome:
+        agent, run_id, ws = self.agents[agent_id], run["id"], self.workspace(run)
         for name in json.loads(run["attachments"]):
             write_context(
                 cwd, f"attachments/{name}", (self.run_dir(run_id) / "attachments" / name).read_bytes()
             )
-        repo = Path(self.project(run)["path"])
-        for engine in engines:
-            feedback = ""
-            for _ in range(2):
-                self._stop_if_cancelled(run_id)
-                await self.gate.wait(lambda m: self.note(run_id, "queue", m), lambda: self._cancelled(run_id))
-                self._stop_if_cancelled(run_id)
-                before = snapshot(repo)
-                req = Request(
-                    agent_id,
-                    base + feedback,
-                    cwd,
-                    agent.writes is not None,
-                    schema,
-                    agent.timeout_minutes * 60,
-                )
-                attempt, result = await self._attempt(run, engine, req, task, accept)
-                if snapshot(repo) != before:
-                    undo()
-                    raise Blocked(
-                        f"your checkout at {repo} changed while {agent_id} was working. Look at `git status` there; "
-                        "if the changes are yours, commit them and run `forge resume`"
-                    )
-                if result.error_kind is None:
-                    return result, engine.name
-                undo()
-                if result.error_kind == "cancelled":
-                    raise Cancelled
-                problems.append(f"{engine.name}: {result.error_kind}: {result.error[:300]}")
-                self.note(
-                    run_id,
-                    "retry",
-                    f"{agent_id} on {engine.name} failed ({result.error_kind}): {result.error[:200]}",
-                )
-                if result.error_kind in ENGINE_FAULTS:
-                    break
-                if result.error_kind in ("malformed", "rejected"):
-                    feedback = f"\n\n# Your previous attempt was rejected\n{result.error}\nCorrect this and do the task again."
-        raise Blocked(f"{agent_id} could not finish. " + " | ".join(problems[-4:]))
-
-    async def _attempt(self, run, engine: Adapter, req: Request, task, accept) -> tuple[int, Result]:
-        run_id = run["id"]
-        attempt = self.db.insert(
-            "agent_runs", run_id=run_id, task_id=task["id"] if task else None, stage=run["stage"], agent=req.agent,
-            engine=engine.name, model=engine.model, status="running", log_dir="", started_at=now(),
+        plan = Plan.model_validate_json(run["plan"]) if run["plan"] else None
+        work = Assignment(
+            workflow_run_id=run_id, project_id=str(run["project_id"]), stage=run["stage"],
+            task_id=task["key"] if task else run["stage"], agent=agent, workspace=ws, cwd=cwd,
+            prompt=prompts.role(agent, self.skills) + prompt, paths=self.config(run).paths,
+            task_row_id=task["id"] if task else None, schema=schema, avoid=avoid,
+            allow_manifests=bool(plan and plan.new_dependencies),
+            context_refs=references(pack) if pack else [], context_tokens=pack.estimated_tokens if pack else None,
+            skill_refs=[SkillReference(name=n, content_hash=sha256(self.skills[n].body)) for n in agent.skills],
         )  # fmt: skip
-        log_dir = self.run_dir(run_id) / f"{attempt:04d}-{req.agent}-{engine.name}"
-        log_dir.mkdir(parents=True, exist_ok=True)
-        self.db.update("agent_runs", attempt, log_dir=str(log_dir))
-        self.note(
-            run_id, "agent", f"{req.agent} started on {engine.name}" + (f": {task['title']}" if task else "")
+        if pack:
+            self.artifact(run_id, "context", f"context-{work.task_id}.json", manifest(pack))
+        return await self.service.run(
+            work,
+            cancelled=lambda: self._cancelled(run_id),
+            note=lambda kind, message: self.note(run_id, kind, message),
+            save_partial=save_partial,
         )
-        files, peak = None, 0
-        try:
-            cmd = engine.command(engine.executable(), req, log_dir)
-            proc = await run_process(
-                cmd.argv, req.cwd, log_dir, name="agent", stdin=cmd.stdin, env=cmd.env, timeout=req.timeout,
-                cancelled=lambda: self._cancelled(run_id),
-                watch=engine.watch,
-                on_start=lambda pid, t: self.db.update("agent_runs", attempt, pid=pid, pid_started=t),
-            )  # fmt: skip
-            peak = proc.peak_mb
-            if proc.cancelled:
-                result = Result(error_kind="cancelled")
-            elif proc.timed_out:
-                result = Result(
-                    error_kind="timeout", error=f"no answer within {req.timeout / 60:.0f} minutes"
-                )
-            elif proc.ended == "stalled":
-                result = Result(error_kind="stalled", error="the engine went silent and was stopped")
-            else:
-                result = engine.parse(proc)
-        except (OSError, ValueError) as e:
-            result = Result(error_kind="missing", error=str(e))
-        if result.error_kind is None:
-            try:
-                if req.schema:
-                    data = result.data if result.data is not None else find_json(result.text)
-                    result.data = req.schema.model_validate(data)
-                files = accept(result)
-            except ValidationError as e:
-                lines = [f"{'.'.join(map(str, x['loc'])) or 'answer'}: {x['msg']}" for x in e.errors()[:8]]
-                result = Result(error_kind="malformed", error="; ".join(lines), usage=result.usage)
-            except Rejected as e:
-                result = Result(error_kind="rejected", error=str(e), usage=result.usage)
-        self.db.update(
-            "agent_runs", attempt, status="failed" if result.error_kind else "succeeded", error_kind=result.error_kind,
-            error=result.error, peak_mb=peak, usage=json.dumps(result.usage),
-            changed_files=json.dumps(files) if files is not None else None, ended_at=now(),
-        )  # fmt: skip
-        return attempt, result
+
+    def _context(self, run, cwd: Path, summary: str, text: str = "", hints=(), acceptance=()) -> ContextPack:
+        packager = ContextPackager(cwd, self.settings.context_budget_tokens, self.config(run).paths)
+        return packager.pack(
+            task_summary=summary, acceptance=list(acceptance), hints=list(hints), text=text or summary
+        )
+
+    async def _checks(self, run, cwd: Path, log_dir: Path) -> list[CheckResult]:
+        def cancelled() -> bool:
+            return self._cancelled(run["id"])
+
+        async with self.guard.slot(
+            "heavy", None, lambda m: self.note(run["id"], "queue", m), cancelled
+        ) as granted:
+            if not granted:
+                raise Cancelled
+            return await run_checks(self.config(run), cwd, log_dir, cancelled)
 
     # ---- stages ------------------------------------------------------------------------------
 
@@ -422,9 +360,9 @@ class Orchestrator:
         ws = self.workspace(run)
         cwd = ws.ensure_main(run["base_sha"])
         already_failing = await self._baseline(run, ws)
-        prompt = prompts.plan(run, self.config(run), already_failing)
-        result, _ = await self.call(run, "cto", prompt, cwd, schema=Plan)
-        plan: Plan = result.data
+        pack = self._context(run, cwd, run["request"])
+        prompt = prompts.plan(run, self.config(run), already_failing, pack, repo_map(cwd))
+        plan: Plan = (await self.call(run, "cto", prompt, cwd, schema=Plan, pack=pack)).data
         self.db.update("workflow_runs", run["id"], plan=plan.model_dump_json())
         path = self.artifact(run["id"], "plan", "plan.md", report.plan_markdown(plan))
         if plan.open_questions:
@@ -439,7 +377,7 @@ class Orchestrator:
         if not path.exists():
             self.note(run["id"], "check", "running checks before any change")
             log_dir = self.run_dir(run["id"]) / "baseline"
-            results = await run_checks(self.config(run), ws.main, log_dir, lambda: self._cancelled(run["id"]))
+            results = await self._checks(run, ws.main, log_dir)
             ws.reset(ws.main)
             self._stop_if_cancelled(run["id"])
             self._need_programs(results)  # before any agent spends time on work that cannot be checked
@@ -471,9 +409,13 @@ class Orchestrator:
 
     async def _stage_design(self, run) -> None:
         cwd = self.workspace(run).ensure_main(run["base_sha"])
-        result, _ = await self.call(run, "architect", prompts.design(run), cwd, schema=Design)
-        self.artifact(run["id"], "design", "design.md", report.design_markdown(result.data))
-        self._go(run["id"], Stage.BUILD, design=result.data.model_dump_json())
+        plan = Plan.model_validate_json(run["plan"])
+        text = "\n".join([*plan.requirements, *(t.description for t in plan.tasks)])
+        pack = self._context(run, cwd, plan.summary, text)
+        prompt = prompts.design(run, pack, repo_map(cwd))
+        design: Design = (await self.call(run, "architect", prompt, cwd, schema=Design, pack=pack)).data
+        self.artifact(run["id"], "design", "design.md", report.design_markdown(design))
+        self._go(run["id"], Stage.BUILD, design=design.model_dump_json())
 
     async def _stage_build(self, run) -> None:
         run_id = run["id"]
@@ -498,30 +440,19 @@ class Orchestrator:
     async def _task(self, run, task_id: int) -> bool:
         run_id, ws, cfg = run["id"], self.workspace(run), self.config(run)
         task = self.db.one("SELECT * FROM tasks WHERE id = ?", task_id)
-        agent = self.agents[task["agent"]]
         cwd, sha = ws.create_task(task["key"])
         self.db.update("tasks", task_id, status=TaskStatus.RUNNING, base_sha=sha)
-        plan = Plan.model_validate_json(run["plan"])
-
-        def accept(_: Result) -> list[str]:
-            files = ws.changed(cwd)
-            if not files:
-                raise Rejected(
-                    "No files were changed. Use your edit tools to make the change in the workspace."
-                )
-            if bad := violations(files, agent.writes, cfg.paths, bool(plan.new_dependencies)):
-                raise Rejected("You changed files outside your role: " + ", ".join(bad))
-            return files
-
-        def undo() -> None:
-            self._save_partial(run_id, ws, task["key"], "rejected")
-            ws.reset(cwd)
-
+        design = Design.model_validate_json(run["design"])
+        acceptance = json.loads(task["acceptance"])
+        text = task["description"] + "\n" + design.interfaces
+        pack = self._context(run, cwd, task["title"], text, design.files, acceptance)
         try:
-            prompt = prompts.task(run, task, cfg)
-            result, engine = await self.call(
-                run, task["agent"], prompt, cwd, task=task, accept=accept, undo=undo
-            )
+            prompt = prompts.task(run, task, cfg, pack, self._handoffs(run, task), repo_map(cwd))
+            done = await self.call(
+                run, task["agent"], prompt, cwd, task=task, pack=pack,
+                save_partial=lambda: self._save_partial(run_id, ws, task["key"], "rejected"),
+            )  # fmt: skip
+            result, engine = done.result, done.engine
             ws.commit(
                 cwd,
                 task["agent"],
@@ -535,17 +466,38 @@ class Orchestrator:
             ws.drop_task(task["key"])
             self.db.update("tasks", task_id, status=TaskStatus.FAILED, summary=str(e))
             return False
-        self.db.update("tasks", task_id, status=TaskStatus.DONE, summary=result.text[-2000:])
+        self.db.update("tasks", task_id, status=TaskStatus.DONE, summary=result.summary)
         ws.drop_task(task["key"])
         self.note(run_id, "task", f"{task['key']} done ({engine})")
         return True
+
+    def _handoffs(self, run, task) -> list[Handoff]:
+        """What finished tasks this one builds on left behind.
+
+        The test engineer gets none: tests come from the requirements, not from what the developer says.
+        """
+        if task["agent"] == "test-engineer":
+            return []
+        rows = self.db.all(
+            """SELECT t.*, (SELECT changed_files FROM agent_runs a WHERE a.task_id = t.id AND a.status = 'succeeded'
+                            ORDER BY a.id DESC LIMIT 1) AS files
+               FROM task_dependencies d JOIN tasks t ON t.id = d.depends_on
+               WHERE d.task_id = ? AND t.status = 'done' ORDER BY t.id""",
+            task["id"],
+        )
+        return [
+            handoff_from(
+                objective=t["title"], changed_files=json.loads(t["files"] or "[]"), summary=t["summary"], checks=[]
+            )
+            for t in rows
+        ]  # fmt: skip
 
     async def _stage_check(self, run) -> None:
         run_id, ws, cfg = run["id"], self.workspace(run), self.config(run)
         cwd = ws.ensure_main(run["base_sha"])
         self.note(run_id, "check", "running checks: " + ", ".join(c.name for c in cfg.checks))
         log_dir = self.run_dir(run_id) / f"checks-{secrets.token_hex(2)}"
-        results = await run_checks(cfg, cwd, log_dir, lambda: self._cancelled(run_id))
+        results = await self._checks(run, cwd, log_dir)
         ws.reset(cwd)  # a check must not change what gets delivered
         self._stop_if_cancelled(run_id)
         self.artifact(run_id, "checks", "checks.json", json.dumps([asdict(r) for r in results], indent=2))
@@ -557,8 +509,9 @@ class Orchestrator:
             return self._go(run_id, Stage.REVIEW)
         self._need_programs(failed)
         self._check_fix_budget(run, f"checks still failing: {', '.join(r.name for r in failed)}")
-        result, _ = await self.call(run, "cto", prompts.triage(run, cfg, failed), cwd, schema=Triage)
-        t: Triage = result.data
+        pack = self._context(run, cwd, "Failed checks", "\n".join(r.detail for r in failed))
+        prompt = prompts.triage(run, cfg, failed, pack)
+        t: Triage = (await self.call(run, "cto", prompt, cwd, schema=Triage, pack=pack)).data
         if t.environment_problem:
             raise Blocked(f"checks fail because of the environment, not the code: {t.cause}")
         fixes = {self._coder(run): t.code_instructions, "test-engineer": t.test_instructions}
@@ -585,11 +538,19 @@ class Orchestrator:
         }  # fmt: skip
         write_context(cwd, "changes.diff", ws.diff(run["base_sha"]))
         checks = self.checks(run_id)
-        result, engine = await self.call(
+        done = await self.call(
             run, "code-reviewer", prompts.review(run, checks), cwd, schema=Review, avoid=authors
         )
-        review: Review = result.data
-        record = review.model_dump() | {"engine": engine, "independent": engine not in authors}
+        review, engine = done.data, done.engine
+        criteria = Plan.model_validate_json(run["plan"]).acceptance_criteria
+        gates = [
+            check_tests(checks),
+            check_acceptance(criteria, review.criteria_met, review.criteria_not_met),
+        ]
+        record = review.model_dump() | {
+            "engine": engine, "independent": engine not in authors,
+            "gates": [g.model_dump(mode="json") for g in gates],
+        }  # fmt: skip
         self.db.update("workflow_runs", run_id, review=json.dumps(record))
         serious = [f for f in review.findings if f.severity != "minor"]
         serious += [
@@ -621,8 +582,8 @@ class Orchestrator:
 
     async def _stage_revise(self, run) -> None:
         cwd = self.workspace(run).ensure_main(run["base_sha"])
-        result, _ = await self.call(run, "cto", prompts.revise(run, self.config(run)), cwd, schema=Revision)
-        r: Revision = result.data
+        prompt = prompts.revise(run, self.config(run))
+        r: Revision = (await self.call(run, "cto", prompt, cwd, schema=Revision)).data
         fixes = {
             self._coder(run): r.code_instructions,
             "test-engineer": r.test_instructions,

@@ -70,8 +70,13 @@ class App:
                 if self.engines is None or time.time() - self.engines[0] > 300:
                     self.engines = (time.time(), engine_status(orc.settings))
                 return self.engines[1]
+            case ["routing"]:
+                return view.routing(orc)
             case ["run", run_id]:
                 return view.run_detail(db, orc, run_id)
+            case ["run", run_id, "metrics"]:
+                orc.row(run_id)  # an unknown run is an error, not an empty table
+                return view.metrics(db, run_id)
             case ["run", run_id, "activity"]:
                 return view.activity(db, run_id)
             case ["run", run_id, "diff"]:

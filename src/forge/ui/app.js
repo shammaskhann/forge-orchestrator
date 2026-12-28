@@ -93,7 +93,7 @@ function drawMeters() {
 }
 async function drawEngines() {
   const engines = await api("engines");
-  $("engines").replaceChildren(...engines.map((e) => el("span", { class: e.ready ? "" : "off", title: `${e.detail}; model ${e.model}` }, ({ claude: "Claude", antigravity: "Antigravity", opencode: "OpenCode" })[e.name] || e.name)));
+  $("engines").replaceChildren(...engines.map((e) => el("span", { class: e.ready ? "" : "off", title: `${e.detail}; model ${e.model}` }, engineName(e.name))));
 }
 const project = () => S.state?.projects.find((p) => p.id === S.project);
 function pick(id) { S.project = id; S.runId = S.run = S.filter = null; localStorage.project = id; draw(); $("text").focus(); }
@@ -340,12 +340,53 @@ function drawNow() {
   if (!rows.length && S.run?.status === "running" && ["check", "plan"].includes(S.run.stage)) rows.push(["Check runner", "Running the project's checks", "", ""]);
   $("now").replaceChildren(...rows.map(([who, what, time, engine]) => el("div", {}, el("b", {}, who), el("span", { title: what }, what), el("time", {}, [engine, time].filter(Boolean).join(" · ")))));
 }
+const NAMES = { claude: "Claude", antigravity: "Antigravity", opencode: "OpenCode" };
+const engineName = (id) => NAMES[id] || id;
+const count = (n) => (n == null ? "not reported" : n.toLocaleString("en-US"));
+const percent = (v) => (v == null ? "no data" : Math.round(v * 100) + "%");
+const spent = (s) => (s == null ? "no data" : clock(Math.round(s)));
+const total = (t) => count(t.total) + (t.total != null && t.unreported ? ` (${t.unreported} not reported)` : "");
+
+function attemptLine(a, who) {
+  const t = a.tokens;
+  const facts = [a.outcome, clock(a.seconds), t && `${count(t.in)} tokens in, ${count(t.out)} out${t.estimated ? " (estimated)" : ""}`,
+    a.files.length && `${a.files.length} ${a.files.length === 1 ? "file" : "files"}`].filter(Boolean).join(" · ");
+  return el("small", {}, `${who ? who + " on " : ""}${engineName(a.engine)}: ${facts}`,
+    a.error && el("span", { class: "why" }, a.error), a.next && el("span", { class: "why" }, "Next: " + a.next));
+}
+
+function metricsTable({ overall, engines }) {
+  const names = Object.keys(engines), columns = [overall, ...names.map((n) => engines[n])];
+  const row = (label, cell) => el("tr", {}, el("th", { scope: "row" }, label), columns.map((c) => el("td", {}, cell(c))));
+  return el("table", { class: "metrics" },
+    el("tr", {}, el("th"), ["All", ...names.map(engineName)].map((n) => el("th", { scope: "col" }, n))),
+    row("Attempts", (c) => String(c.attempts)),
+    row("Succeeded", (c) => String(c.succeeded)),
+    row("Accepted first try", (c) => percent(c.first_attempt_acceptance)),
+    row("Tokens in", (c) => total(c.tokens.input_tokens)),
+    row("Tokens out", (c) => total(c.tokens.output_tokens)),
+    row("Tokens cached", (c) => total(c.tokens.cached_tokens)),
+    row("Time", (c) => spent(c.wall_seconds)),
+    Object.keys(overall.lost).map((p) => row("Lost: " + p, (c) => (p in c.lost ? spent(c.lost[p]) : "-"))));
+}
+const routeList = (routes) => [el("h3", {}, "Who does what"), ...routes.map((r) => el("div", { class: "task" },
+  el("div", {}, el("span", {}, r.work)), el("small", {}, r.agents.join(", ")),
+  r.engines.map((e) => el("small", { class: e.eligible ? "" : "skipped" }, `${engineName(e.engine)}: ${e.eligible ? e.reason : "skipped, " + e.reason}`))))];
+
+async function drawEnginesTab(box, id) {
+  const [data, routes] = await Promise.all([id ? api(`run/${id}/metrics`) : null, api("routing")]);
+  if (S.runId !== id || S.tab !== "engines") return;
+  when("panel", ["engines", id, data, routes], () => box.replaceChildren(
+    !data || !data.overall.attempts ? el("p", { class: "empty" }, id ? "No agent has run yet." : "Choose a run to see what each engine did.") : metricsTable(data),
+    ...routeList(routes)));
+}
 function setTab(tab) { S.tab = tab; draw(); drawPanel(); }
 const drawPanel = attempt(async () => {
   const box = $("panel"), id = S.runId, tab = S.tab, empty = (t) => el("p", { class: "empty" }, t);
   for (const b of document.querySelectorAll("[role=tab]")) b.setAttribute("aria-selected", b.dataset.tab === tab);
   box.setAttribute("aria-labelledby", "tab-" + tab);
   $("filter").hidden = !S.filter || tab !== "activity"; $("filter").textContent = `Only ${SHORT[S.filter] || ""} ×`;
+  if (tab === "engines") return drawEnginesTab(box, id);
   if (!S.run) return when("panel", [tab, id], () => box.replaceChildren(empty({ activity: "Each agent's steps appear here while it works.", tasks: "The plan's tasks appear here.", changes: "Changed files appear here." }[tab])));
   if (tab === "activity") {
     const steps = (await api(`run/${id}/activity`)).filter((s) => !S.filter || s.agent === S.filter);
@@ -356,13 +397,14 @@ const drawPanel = attempt(async () => {
       if (end) box.scrollTop = box.scrollHeight;
     });
   } else if (tab === "tasks") when("panel", [tab, id, S.run.tasks, S.run.checks, S.run.attempts.map((a) => [a.id, a.status])], () => {
-    const { tasks, attempts, checks } = S.run, color = { done: "delivered", failed: "blocked", running: "running" };
+    const { tasks, attempts, checks } = S.run, other = attempts.filter((a) => a.task == null), color = { done: "delivered", failed: "blocked", running: "running" };
     box.replaceChildren(...(tasks.length ? tasks.map((t) => {
       const tries = attempts.filter((a) => a.task === t.id), after = t.after.map((i) => tasks.find((x) => x.id === i)?.title);
       return el("div", { class: "task" }, el("div", {}, el("span", { class: "dot " + (color[t.status] || "") }), el("span", {}, t.title)),
         el("small", {}, `${agentName(t.agent)}, ${t.status}${after.length && t.status === "pending" ? `, after ${after.join(" and ")}` : ""}`),
-        tries.map((a) => el("small", {}, `${a.engine}: ${a.status} in ${clock(a.seconds)}${a.files.length ? `, ${a.files.length} files` : ""}${a.error ? `. ${a.error}` : ""}`)));
+        tries.map((a) => attemptLine(a)));
     }) : [empty("The plan's tasks appear here once you approve it.")]),
+    ...(other.length ? [el("div", { class: "task" }, el("div", {}, el("span", {}, "Planning and review")), other.map((a) => attemptLine(a, agentName(a.agent))))] : []),
     ...checks.map((c) => el("div", { class: "task" }, el("div", {}, el("span", { class: "dot " + (c.passed ? "delivered" : "blocked") }), el("span", {}, `Check: ${c.name}`)), !c.passed && el("pre", {}, c.detail))));
   });
   else {

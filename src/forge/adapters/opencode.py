@@ -1,8 +1,9 @@
 import json
 from pathlib import Path
 
+from ..contract import ExecutionRequest, Usage
 from ..process import ProcResult
-from .base import Adapter, Command, Request, Result, classify
+from .base import Adapter, Command, Parsed, error_text, failure, json_lines, no_result
 
 
 class OpenCode(Adapter):
@@ -11,12 +12,18 @@ class OpenCode(Adapter):
     name = "opencode"
     can_write = True
     exe_names = ("opencode",)
+    auth_modes = ("none (free models)",)
+    native_schema = False
+    notes = (
+        "No schema option: FORGE finds the JSON in the answer.",
+        "Can go silent and never exit; a watchdog stops it.",
+    )
 
     @property
     def model(self) -> str:
         return self.config.model or self.settings.opencode_model_allowlist[0]
 
-    def command(self, exe: str, req: Request, log_dir: Path) -> Command:
+    def command(self, exe: str, request: ExecutionRequest, log_dir: Path) -> Command:
         if self.model not in self.settings.opencode_model_allowlist:
             raise ValueError(f"{self.model} is not in opencode_model_allowlist; check its data policy first")
         config = {
@@ -24,7 +31,7 @@ class OpenCode(Adapter):
                 "*": "deny",
                 "read": {"*": "allow", "*.env": "deny", "*.env.*": "deny"},
                 "glob": "allow", "grep": "allow", "list": "allow",
-                "edit": "allow" if req.write else "deny",
+                "edit": "allow" if request.writes else "deny",
                 "bash": "deny", "webfetch": "deny", "task": "deny", "external_directory": "deny",
             },
             "share": "disabled", "autoupdate": False,
@@ -32,7 +39,7 @@ class OpenCode(Adapter):
         # Inline config outranks an opencode.json inside the repository.
         env = {"OPENCODE_CONFIG_CONTENT": json.dumps(config)}
         return Command(
-            [exe, "run", "--pure", "--format", "json", "-m", self.model], stdin=req.prompt, env=env
+            [exe, "run", "--pure", "--format", "json", "-m", self.model], stdin=request.prompt, env=env
         )
 
     def watch(self, output: Path, idle: float) -> str | None:
@@ -51,24 +58,43 @@ class OpenCode(Adapter):
             return "done"
         return "stalled" if idle > 240 else None
 
-    def parse(self, proc: ProcResult) -> Result:
-        text, error, usage = "", "", {"input_tokens": 0, "output_tokens": 0, "estimated_usd": 0}
-        for line in proc.stdout.splitlines():
-            try:
-                event = json.loads(line)
-            except ValueError:
-                continue
+    def parse(self, proc: ProcResult, request: ExecutionRequest) -> Parsed:
+        text, error, steps = "", "", []
+        events = json_lines(proc.stdout)
+        for event in events:
             part = event.get("part") or {}
             if event.get("type") == "text":
                 text = part.get("text", "")  # the last message is the answer
             elif event.get("type") == "step_finish":
-                tokens = part.get("tokens") or {}
-                usage["input_tokens"] += tokens.get("input", 0)
-                usage["output_tokens"] += tokens.get("output", 0)
-                usage["estimated_usd"] += part.get("cost") or 0
+                steps.append(part)
             elif event.get("type") == "error":
                 error = json.dumps(event.get("error") or event)
-        if error or not text or (proc.exit_code and proc.ended != "done"):
-            detail = error or proc.stderr.strip()[-800:] or "empty answer"
-            return Result(text, None, classify(detail), detail[-800:], usage)
-        return Result(text, usage=usage)
+        usage = _usage(steps)
+        if error:
+            return Parsed(text, usage=usage, error=failure(error))
+        if not events:
+            return Parsed(usage=usage, error=no_result(proc))
+        if not text or (proc.exit_code and proc.ended != "done"):
+            return Parsed(text, usage=usage, error=failure(error_text(proc) or "empty answer"))
+        return Parsed(text, usage=usage)
+
+
+def _total(*numbers) -> float | None:
+    """The sum of the numbers that were reported, or None if none were."""
+    known = [n for n in numbers if n is not None]
+    return sum(known) if known else None
+
+
+def _usage(steps: list[dict]) -> Usage:
+    tokens = [s.get("tokens") or {} for s in steps]
+    cache = [t.get("cache") or {} for t in tokens]
+    usage = Usage(
+        # Like Claude's figures: cache writes count as input, reasoning counts as output.
+        input_tokens=_total(*(t.get("input") for t in tokens), *(c.get("write") for c in cache)),
+        output_tokens=_total(*(t.get(k) for t in tokens for k in ("output", "reasoning"))),
+        cached_tokens=_total(*(c.get("read") for c in cache)),
+        estimated_usd=_total(*(s.get("cost") for s in steps)),
+    )
+    if (usage.input_tokens, usage.output_tokens, usage.estimated_usd) != (None, None, None):
+        usage.usage_source = "cli_report"
+    return usage

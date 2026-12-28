@@ -250,3 +250,15 @@ def test_secrets_are_not_passed_on(monkeypatch):
     monkeypatch.setenv("GITHUB_TOKEN", "x")
     env = clean_env()
     assert "ANTHROPIC_API_KEY" not in env and "GITHUB_TOKEN" not in env and "PATH" in {k.upper() for k in env}
+
+
+def test_a_credential_printed_by_a_check_reaches_no_agent(env):
+    secret = "ghp_" + "a1B2" * 9
+    env.write_config(
+        {"name": "c", "command": [sys.executable, "-c", f"import sys; sys.exit('token {secret}')"]}
+    )
+    env.commit()
+    env.drive(env.start())
+    assert "[redacted]" in env.log()[0]["prompt"]  # the plan names the checks that already fail
+    baseline = next((env.home / "runs").glob("*/baseline.json")).read_text("utf-8")
+    assert secret not in baseline

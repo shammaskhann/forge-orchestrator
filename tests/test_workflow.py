@@ -156,7 +156,7 @@ def test_resume_checks_again_instead_of_repeating_an_impossible_fix(env):
     env.script("opencode", backend_dev=[nothing])
     run_id, status = env.to_delivery()
     assert status == "blocked"
-    assert {r["error_kind"] for r in env.tries("backend-dev")[1:]} == {"rejected"}
+    assert {r["error_kind"] for r in env.tries("backend-dev")[1:]} == {"scope", "evidence"}
     passing = Check(name="c", command=[sys.executable, "-c", ""])
     cfg = load_project(env.repo).model_copy(update={"checks": [passing]})
     env.db.run("UPDATE projects SET config = ?", cfg.model_dump_json())

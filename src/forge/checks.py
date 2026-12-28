@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .config import Check, ProjectConfig
+from .context import redact
 from .process import run_process, search_path
 
 
@@ -60,4 +61,6 @@ async def _run(check: Check, cwd: Path, log_dir: Path, cancelled) -> CheckResult
     )  # fmt: skip
     note = f"timed out after {check.timeout_seconds}s\n" if p.timed_out else ""
     passed = p.exit_code == 0 and not p.timed_out and not p.cancelled
-    return CheckResult(check.name, passed, note + (p.stdout + "\n" + p.stderr).strip()[-6000:], p.seconds)
+    # Agents and reports get this text, and a failing test can print a credential.
+    output = redact((p.stdout + "\n" + p.stderr).strip()[-60_000:])[-6000:]
+    return CheckResult(check.name, passed, note + output, p.seconds)

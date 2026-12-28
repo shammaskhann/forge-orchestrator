@@ -4,6 +4,7 @@ import json
 from datetime import datetime
 
 from .checks import CheckResult
+from .contract import ErrorCategory
 from .db import DB
 from .models import Design, Plan
 from .workspace import Workspace
@@ -11,6 +12,25 @@ from .workspace import Workspace
 
 def _list(items) -> str:
     return "\n".join(f"- {i}" for i in items) or "- None"
+
+
+# People see these, never the category names.
+PROBLEMS = {
+    ErrorCategory.MISSING_BINARY: "engine program not found",
+    ErrorCategory.AUTH: "not signed in",
+    ErrorCategory.RATE_LIMIT: "usage limit reached",
+    ErrorCategory.NETWORK: "connection failed",
+    ErrorCategory.PERMISSION: "not allowed to do what it needed",
+    ErrorCategory.TIMEOUT: "ran out of time",
+    ErrorCategory.STALLED: "engine went silent",
+    ErrorCategory.CANCELLED: "cancelled",
+    ErrorCategory.INVALID_OUTPUT: "answer in the wrong format",
+    ErrorCategory.SCOPE: "changed files outside its role",
+    ErrorCategory.EVIDENCE: "no usable work found",
+    ErrorCategory.ENGINE: "engine reported an error",
+}
+
+_VERDICT = {True: "passed", False: "FAILED", None: "unresolved"}
 
 
 def plan_markdown(p: Plan) -> str:
@@ -47,6 +67,11 @@ def final_markdown(db: DB, run, ws: Workspace, checks: list[CheckResult]) -> str
         + _list(f"{c.name}: {'passed' if c.passed else 'FAILED'}" for c in checks),
         f"## Review by {review['engine']} ({who})\n{review['summary']}",
         f"### Criteria judged met\n{_list(review['criteria_met'])}",
+        "### Validation gates\n"
+        + _list(
+            f"{g['gate']}: {_VERDICT[g['passed']]}{': ' + g['detail'] if g['detail'] else ''}"
+            for g in review.get("gates", [])
+        ),
         "### Remaining minor findings\n"
         + _list(f"{f['file']}: {f['issue']} ({f['suggestion']})" for f in review["findings"]),
         f"## Requirements\n{_list(plan.requirements)}",
@@ -70,6 +95,6 @@ def _attempt(r) -> str:
             (datetime.fromisoformat(r["ended_at"]) - datetime.fromisoformat(r["started_at"])).total_seconds()
         )
     usd = json.loads(r["usage"] or "{}").get("estimated_usd")
-    result = r["status"] + (f" ({r['error_kind']})" if r["error_kind"] else "")
+    result = r["status"] + (f" ({PROBLEMS.get(r['error_kind'], r['error_kind'])})" if r["error_kind"] else "")
     cost = f"{usd:.2f}" if usd is not None else "-"
     return f"| {r['agent']} | {r['engine']} | {result} | {seconds} | {r['peak_mb'] or '-'} | {cost} |"

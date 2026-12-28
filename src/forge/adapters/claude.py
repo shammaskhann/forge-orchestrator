@@ -1,8 +1,11 @@
 import json
 from pathlib import Path
 
+from ..contract import ExecutionRequest, Usage
 from ..process import ProcResult
-from .base import Adapter, Command, Request, Result, classify, find_json, inline_schema, json_lines
+from .base import Adapter, Command, Parsed, failure, find_json, inline_schema, json_lines, no_result
+
+_WINDOWS = ("five_hour", "seven_day")
 
 
 class Claude(Adapter):
@@ -11,9 +14,10 @@ class Claude(Adapter):
     name = "claude"
     can_write = True
     exe_names = ("claude",)
+    notes = ("No OS sandbox on native Windows; access is limited by the tool rules.",)
 
-    def command(self, exe: str, req: Request, log_dir: Path) -> Command:
-        tools = ["Read", "Glob", "Grep"] + (["Edit", "Write"] if req.write else [])
+    def command(self, exe: str, request: ExecutionRequest, log_dir: Path) -> Command:
+        tools = ["Read", "Glob", "Grep"] + (["Edit", "Write"] if request.writes else [])
         rules = {
             "permissions": {
                 "deny": ["Read(**/.env)", "Read(**/.env.*)", "Read(~/.ssh/**)", "Read(~/.aws/**)"]
@@ -22,38 +26,54 @@ class Claude(Adapter):
         argv = [
             exe, "-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence",
             "--tools", ",".join(tools),  # no blanket approval: that would allow reads outside the workspace
-            "--permission-mode", "acceptEdits" if req.write else "dontAsk", "--permission-prompts", "none",
+            "--permission-mode", "acceptEdits" if request.writes else "dontAsk", "--permission-prompts", "none",
             # Ignore the user's and the repository's own hooks, plugins and MCP servers.
             "--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands",
             "--settings", json.dumps(rules), "--max-turns", str(self.settings.max_turns),
         ]  # fmt: skip
         if self.model:
             argv += ["--model", self.model]
-        if req.schema:
-            argv += ["--json-schema", json.dumps(inline_schema(req.schema))]
-        return Command(argv, stdin=req.prompt)
+        if request.output_contract.json_schema:
+            argv += ["--json-schema", json.dumps(inline_schema(request.output_contract.json_schema))]
+        return Command(argv, stdin=request.prompt)
 
-    def parse(self, proc: ProcResult) -> Result:
+    def parse(self, proc: ProcResult, request: ExecutionRequest) -> Parsed:
         events = json_lines(proc.stdout)
         out = next((e for e in reversed(events) if e.get("type") == "result"), None)
         if out is None:
-            detail = (proc.stderr or proc.stdout).strip()[-800:]
-            return Result(error_kind=classify(detail), error=detail or f"exit code {proc.exit_code}")
-        usage = dict(out.get("usage") or {})
-        usage = {k: v for k, v in usage.items() if isinstance(v, int)}
-        usage["estimated_usd"] = out.get("total_cost_usd")
-        for e in events:  # how much of the plan's limits is used, as a fraction
-            windows = (e.get("rate_limit_info") or {}).get("unifiedWindows") or {}
-            usage |= {f"plan_{k}": v.get("utilization") for k, v in windows.items() if isinstance(v, dict)}
-        text = str(out.get("result") or "")
+            return Parsed(usage=_usage({}, events), error=no_result(proc))
+        text, usage = str(out.get("result") or ""), _usage(out, events)
         # `subtype` can say "success" on an API error, so is_error decides.
         if out.get("is_error") or out.get("subtype") not in (None, "success"):
-            detail = text or str(out.get("subtype"))
-            return Result(text, None, classify(detail), detail[-800:], usage)
-        return Result(text, out.get("structured_output"), usage=usage)
+            # Without is_error the text is the model's own words, not an error message.
+            detail = text if out.get("is_error") and text else str(out.get("subtype"))
+            return Parsed(text, usage=usage, error=failure(detail))
+        return Parsed(text, out.get("structured_output"), usage)
 
     def status_command(self):
         return ["auth", "status"]
 
     def signed_in(self, proc: ProcResult) -> bool:
         return bool((find_json(proc.stdout) or {}).get("loggedIn"))
+
+
+def _usage(out: dict, events: list[dict]) -> Usage:
+    tokens = out.get("usage") or {}
+    quota = {}
+    for e in events:  # how much of the plan's limits is used, as a fraction
+        windows = (e.get("rate_limit_info") or {}).get("unifiedWindows") or {}
+        for key in _WINDOWS:
+            used = (windows.get(key) or {}).get("utilization")
+            if used is not None:
+                quota[key] = used
+    read, made = tokens.get("input_tokens"), tokens.get("cache_creation_input_tokens")
+    usage = Usage(
+        input_tokens=None if read is None else read + (made or 0),
+        output_tokens=tokens.get("output_tokens"),
+        cached_tokens=tokens.get("cache_read_input_tokens"),
+        estimated_usd=out.get("total_cost_usd"),
+        quota=quota,
+    )
+    if tokens or quota or usage.estimated_usd is not None:
+        usage.usage_source = "cli_report"
+    return usage

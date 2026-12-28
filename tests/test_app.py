@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import psutil
 import pytest
+from conftest import GOOD
 
 from forge import projects
 from forge import server as server_module
@@ -324,3 +325,53 @@ def test_a_server_from_before_an_update_is_replaced(env):
         assert server_module.running_url() is None and child.wait(10) is not None
     finally:
         child.kill()
+
+
+# ---- what the engines did
+
+
+def test_attempts_and_metrics_in_plain_words_without_secrets(env, client):
+    secret = "sk-ant-api03-" + "a1B2c3D4e5" * 4
+    env.script(backend_dev=[{"error": f"usage limit reached, token {secret}"}])
+    env.script("opencode", backend_dev=[GOOD | {"usage": {"input_tokens": 1200, "output_tokens": 30}}])
+    env.script("antigravity")  # reviews, while claude waits out its limit
+    run_id, status = env.to_delivery()
+    assert status == "waiting", env.said
+    detail = client(f"run/{run_id}")[1]
+    failed, done = [a for a in detail["attempts"] if a["agent"] == "backend-dev"]
+    assert failed["outcome"] == "usage limit reached" and failed["tokens"] is None
+    assert failed["next"] == "The usage limit was reached. Switching to another engine."
+    assert (
+        done["outcome"] == "succeeded" and done["tokens"]["in"] == 1200 and done["tokens"]["cached"] is None
+    )
+    metrics = client(f"run/{run_id}/metrics")[1]
+    assert "usage limit reached" in metrics["overall"]["lost"]
+    assert metrics["engines"]["claude"]["tokens"]["input_tokens"]["total"] is None
+    for answer in (detail, metrics):
+        text = json.dumps(answer)
+        assert secret not in text and "prompt_hash" not in text and "assistant_output" not in text
+
+
+def test_routing_and_empty_metrics(env, client):
+    routes = client("routing")[1]
+    code = next(r for r in routes if r["work"] == "Writing code")
+    assert "Backend Developer" in code["agents"]
+    assert code["engines"][0] == {"engine": "claude", "eligible": True, "reason": "preferred"}
+    run_id = env.start()
+    assert client(f"run/{run_id}/metrics")[1]["overall"]["attempts"] == 0
+    assert client("run/nope/metrics")[0] == 409
+
+
+def test_attempts_from_before_this_milestone_still_show(env, client):
+    run_id = env.start()
+    env.db.insert(
+        "agent_runs", run_id=run_id, stage="plan", agent="cto", engine="claude", status="failed",
+        error_kind="rate_limit", log_dir="", started_at="2026-01-01T00:00:00+00:00",
+        ended_at="2026-01-01T00:00:05+00:00",
+        usage='{"input_tokens": 7, "cache_read_input_tokens": 3, "plan_five_hour": 0.5, "plan_seven_day": 0.1}',
+    )  # fmt: skip
+    (old,) = client(f"run/{run_id}")[1]["attempts"]
+    assert old["outcome"] == "usage limit reached" and old["next"] == "" and old["seconds"] == 5
+    assert old["tokens"] == {"in": 7, "out": None, "cached": 3, "estimated": False}
+    assert client("state")[1]["plan_usage"] == {"five_hour": 0.5, "seven_day": 0.1}
+    assert client(f"run/{run_id}/metrics")[1]["overall"]["tokens"]["cached_tokens"]["total"] == 3

@@ -1,5 +1,7 @@
 """The `forge` command."""
 
+import asyncio
+import json
 import os
 import shutil
 import sys
@@ -12,6 +14,8 @@ from pydantic import ValidationError
 from rich.console import Console
 from rich.table import Table
 
+from . import view
+from .adapters import all_adapters
 from .config import Check, ProjectConfig, home, load_project, load_settings
 from .db import DB
 from .doctor import engine_status
@@ -19,6 +23,8 @@ from .engine import ForgeError, Orchestrator, drive
 from .models import Status
 from .projects import register
 from .registry import load_agents, load_skills
+from .router import Router
+from .telemetry import RunRepository
 from .workspace import GitError, git
 
 if sys.stdout is None:  # started from the desktop shortcut, without a console
@@ -175,6 +181,189 @@ def skills():
     """List the skills."""
     for s in load_skills().values():
         _say(f"{s.name}: {s.description}")
+
+
+_CAPABILITIES = {
+    "file_editing": "edits files",
+    "shell": "runs commands",
+    "structured_output": "structured answers",
+    "streaming": "streaming",
+    "tool_approval_controls": "tool limits",
+    "usage_reporting": "reports usage",
+    "cancellation": "can be cancelled",
+    "session_continuation": "continues sessions",
+}
+
+
+async def _probe(adapters: dict) -> list:
+    """Capabilities and health of every engine. A disabled engine is not started."""
+
+    async def one(adapter):
+        health = await adapter.health_check() if adapter.config.enabled else None
+        return adapter, await adapter.capabilities(), health
+
+    return await asyncio.gather(*(one(a) for a in adapters.values()))
+
+
+def _yes(value: bool | None, unknown: str) -> str:
+    return unknown if value is None else "yes" if value else "no"
+
+
+def _describe(adapter, caps, health) -> None:
+    _say(f"{adapter.name} (model {adapter.model or 'default'})")
+    if health is None:
+        _say("  disabled in your settings")
+    else:
+        signed = _yes(health.authenticated, "not checked or not needed")
+        _say(f"  installed: {_yes(health.installed, '')}   signed in: {signed}")
+        _say(f"  version: {health.version or 'unknown'}")
+        if health.error:
+            _say(f"  problem: {health.error.message}")
+    can = [word for field, word in _CAPABILITIES.items() if getattr(caps, field)]
+    _say(f"  can: {', '.join(can)}")
+    _say(f"  sign-in: {', '.join(caps.authentication_modes)}")
+    for note in caps.notes:
+        _say(f"  note: {note}")
+
+
+@app.command()
+def engines():
+    """Show each engine, what it can do, and which work goes to it."""
+    settings = load_settings()
+    adapters = all_adapters(settings)
+    for found in asyncio.run(_probe(adapters)):
+        _describe(*found)
+    db = DB(home() / "forge.db")
+    router = Router(db, adapters, settings.quota_cooldown_minutes)
+    _say("\nRouting, in the order engines are tried:")
+    for agent in load_agents(settings).values():
+        choices = [
+            f"{c.engine} ({c.reason})" if c.eligible else f"{c.engine} skipped: {c.reason}"
+            for c in router.explain(agent)
+        ]
+        _say(f"  {agent.id} [{agent.profile}]: {'; '.join(choices)}")
+
+
+def _count(tokens: dict) -> str:
+    if tokens["total"] is None:
+        return "not reported"
+    missing = tokens["unreported"]
+    return f"{tokens['total']:,}" + (f" ({missing} not reported)" if missing else "")
+
+
+def _percent(value: float | None) -> str:
+    return "no data" if value is None else f"{value:.0%}"
+
+
+def _time(seconds: float | None) -> str:
+    if seconds is None:
+        return "no data"
+    minutes, seconds = divmod(round(seconds), 60)
+    return f"{minutes}m {seconds:02}s" if minutes else f"{seconds}s"
+
+
+@app.command()
+def metrics(run_id: str = typer.Argument(None, help="One run; all runs if left out")):
+    """Show attempts, success, tokens and time for each engine."""
+    db, orc = _open()
+    if run_id:
+        orc.row(run_id)
+    data = view.metrics(db, run_id)
+    if not data["overall"]["attempts"]:
+        _say("No agent has run yet.")
+        return
+    columns = [data["overall"], *data["engines"].values()]
+    table = Table("", "overall", *data["engines"])
+
+    def row(label: str, cell) -> None:
+        table.add_row(label, *(cell(c) for c in columns))
+
+    row("attempts", lambda c: str(c["attempts"]))
+    row("succeeded", lambda c: str(c["succeeded"]))
+    row("accepted first try", lambda c: _percent(c["first_attempt_acceptance"]))
+    row("work retried", lambda c: _percent(c["retry_ratio"]))
+    for name, label in (("input", "tokens in"), ("output", "tokens out"), ("cached", "tokens cached")):
+        row(label, lambda c, key=f"{name}_tokens": _count(c["tokens"][key]))
+    estimate = "estimated_context_tokens"
+    row("context (estimated)", lambda c: "no data" if c[estimate] is None else f"{c[estimate]:,}")
+    row("time", lambda c: _time(c["wall_seconds"]))
+    for problem in data["overall"]["lost"]:
+        row(f"lost: {problem}", lambda c, p=problem: _time(c["lost"][p]) if p in c["lost"] else "-")
+    out.print(table)
+
+
+_GATES = {
+    "G1": "process",
+    "G2": "answer format",
+    "G3": "allowed files",
+    "G4": "evidence",
+    "G5": "tests",
+    "G6": "acceptance",
+}
+_VERDICTS = {True: "passed", False: "FAILED", None: "not decided"}
+
+
+def _facts(data: dict) -> str:
+    """An event's small facts, without the log path and process clock."""
+    shown = (
+        f"{k}={v if isinstance(v, str) else json.dumps(v)}"
+        for k, v in data.items()
+        if k not in ("log_dir", "started")
+    )
+    return " ".join(shown)[:200]
+
+
+@app.command()
+def events(run_id: str):
+    """Show what happened in every attempt of a run, and what FORGE decided."""
+    db, orc = _open()
+    orc.row(run_id)
+    runs = RunRepository(db)
+    for r in db.all("SELECT * FROM agent_runs WHERE run_id = ? ORDER BY id", run_id):
+        short = (r["uuid"] or "")[:8] or f"#{r['id']}"
+        _say(f"\n{short}  {r['agent']} on {r['engine']}: {view.outcome(r['status'], r['error_kind'])}")
+        found = runs.events(r["uuid"]) if r["uuid"] else []
+        for e in found:
+            _say(f"  {e.timestamp:%H:%M:%S}  {e.type:<26} {_facts(e.data)}".rstrip())
+        if not found:
+            _say("  no events were recorded for this attempt")
+        for gate in json.loads(r["gates"] or "[]"):
+            detail = f": {gate['detail'][:200]}" if gate["passed"] is False and gate["detail"] else ""
+            name = _GATES.get(gate["gate"], gate["gate"])
+            _say(f"  gate {name}: {_VERDICTS[gate['passed']]}{detail}")
+        if r["decision"]:
+            _say(f"  next: {view.next_step(r['decision'])}")
+
+
+@app.command()
+def bench(
+    only: list[str] = typer.Option(None, help="Case ids, repeated or separated by commas"),
+    engine: str = typer.Option(None, help="Run every case on this engine"),
+    yes: bool = typer.Option(False, "--yes", help="Do not ask for confirmation"),
+):
+    """Measure the engines on FORGE's benchmark tasks. Uses your own quota."""
+    from .bench import run_bench
+
+    _say("Warning: this calls the real engines and uses your own plan quota.")
+    if not yes:
+        typer.confirm("Run the benchmark?", abort=True)
+    ids = [i.strip() for value in only or [] for i in value.split(",") if i.strip()]
+    run_bench(load_settings(), only=ids or None, engine=engine, say=_say)
+
+
+@app.command("clean-logs")
+def clean_logs(
+    days: int = typer.Option(30, min=0, help="Keep logs newer than this many days"),
+    max_mb: int = typer.Option(500, min=0, help="Delete the oldest too while logs exceed this size"),
+):
+    """Delete old attempt logs of delivered and cancelled runs. Reports and patches stay."""
+    db = DB(home() / "forge.db")
+    removed = RunRepository(db).prune_logs(home() / "runs", days, max_mb)
+    if not removed:
+        _say("No log files needed removing.")
+        return
+    runs = sorted({p.parent.parent.name for p in removed})
+    _say(f"Removed {len(removed)} log files from {len(runs)} runs: {', '.join(runs)}")
 
 
 @app.command()
