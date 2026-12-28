@@ -7,6 +7,7 @@ from .checks import CheckResult
 from .config import ProjectConfig
 from .models import Design, Plan
 from .registry import Agent, Skill
+from .workspace import DELETE
 
 RULES = """# Working rules
 - You are one worker in an automated workflow. Nobody can answer questions during your turn.
@@ -115,19 +116,27 @@ def task(run, row, cfg: ProjectConfig) -> str:
 {extra}
 {scope}
 Do not edit dependency files, CI files, lint or test configuration, forge.yaml or any .env file unless the task says a dependency was approved.
+To delete a file, replace its whole content with the single line {DELETE}. The workflow then removes it.
 Make the change in the files now. Then finish with a short summary: what changed, and any known gaps.
 """
 
 
-def triage(run, failed: list[CheckResult]) -> str:
+def triage(run, cfg: ProjectConfig, failed: list[CheckResult]) -> str:
     output = "\n\n".join(f"## {r.name}\n{r.detail}" for r in failed)
+    commands = _list(f"{c.name}: {' '.join(c.command)}" for c in [*cfg.setup, *cfg.checks])
     return f"""{_requirements(run)}{_design(run)}
 # Failed checks
 {output}
 
+# Commands
+{commands}
+
 # Your task
 Find the cause by reading the code and tests. The requirements and design decide who is right: if the code
 breaks them, give code_instructions; if a test contradicts them, give test_instructions; give both if needed.
+Developers cannot change forge.yaml, the commands above, build wrappers, CI, lint or test configuration, .env files
+or this PC. If the fix is there, set environment_problem, leave both instructions empty, and say in cause exactly what
+the product owner must do.
 """
 
 

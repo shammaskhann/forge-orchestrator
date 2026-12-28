@@ -12,7 +12,9 @@ from pydantic import BaseModel
 from ..config import EngineSettings, Settings
 from ..process import ProcResult
 
-ErrorKind = Literal["missing", "auth", "quota", "timeout", "stalled", "cancelled", "malformed", "error"]
+ErrorKind = Literal[
+    "missing", "auth", "quota", "timeout", "stalled", "cancelled", "malformed", "rejected", "error"
+]
 # Problems that a second try on the same engine will not fix.
 ENGINE_FAULTS = {"missing", "auth", "quota", "timeout"}
 

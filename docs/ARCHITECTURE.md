@@ -39,6 +39,9 @@ plan -> [approve] -> design -> build -> check -> review -> report -> [approve]
 `forge resume` stops any agent left running, merges work that was already committed, saves the interrupted
 attempt as a patch, and retries that task only.
 
+If the run stopped because a fix for failed checks could not be made, resuming drops that fix and runs the checks
+again with the commands registered now. The cause may be gone, and repeating the same instructions would not help.
+
 ## Differences from the original specification
 
 | Specification | Here | Why |

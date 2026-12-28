@@ -55,6 +55,8 @@ paths:                     # only the test engineer edits tests, only the writer
 ```
 
 After you edit it, run `forge init` again. FORGE uses the registered copy, so an agent cannot change its own checks.
+A command can be a program on PATH or a file in the project, such as `./mvnw`. If `mvn` or `gradle` is not installed,
+FORGE uses the project's own wrapper. If a program is missing altogether, the run stops before any agent starts.
 
 | Command | Purpose |
 |---|---|

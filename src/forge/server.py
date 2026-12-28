@@ -287,12 +287,23 @@ def _record() -> Path:
     return home() / "ui.json"
 
 
+def _code() -> float:
+    """Changes whenever FORGE's own files do."""
+    return max(p.stat().st_mtime for p in Path(__file__).parent.rglob("*.py"))
+
+
 def running_url() -> str | None:
-    """The address of a server that is already up, if there is one."""
+    """The address of a server that is already up. One from before a FORGE update is stopped instead."""
     try:
         saved = json.loads(_record().read_text("utf-8"))
-        alive = abs(psutil.Process(saved["pid"]).create_time() - saved["started"]) <= 1
-        return saved["url"] if alive else None
+        process = psutil.Process(saved["pid"])
+        if abs(process.create_time() - saved["started"]) > 1:
+            return None
+        if saved.get("code") == _code():
+            return saved["url"]
+        process.kill()  # not its children: a run in progress is a separate process and carries on
+        process.wait(10)
+        return None
     except (OSError, ValueError, KeyError, psutil.Error):
         return None
 
@@ -301,7 +312,8 @@ def serve(server: Server) -> None:
     """Serve until nobody has used the window for an hour."""
     me = psutil.Process()
     _record().parent.mkdir(parents=True, exist_ok=True)
-    _record().write_text(json.dumps({"url": server.url, "pid": me.pid, "started": me.create_time()}), "utf-8")
+    record = {"url": server.url, "pid": me.pid, "started": me.create_time(), "code": _code()}
+    _record().write_text(json.dumps(record), "utf-8")
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         while time.monotonic() - server.last_request < IDLE_SECONDS:

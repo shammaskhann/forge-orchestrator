@@ -5,7 +5,7 @@ from pathlib import Path
 
 import yaml
 
-from .config import Check, ProjectConfig, load_project
+from .config import Check, Paths, ProjectConfig, load_project
 from .db import DB, now
 from .workspace import GitError, git
 
@@ -56,9 +56,11 @@ def suggest_checks(path: Path) -> tuple[list[Check], list[Check]]:
     elif has("pyproject.toml") or has("requirements.txt") or has("pytest.ini"):
         checks.append(Check(name="python-tests", command=["python", "-m", "pytest", "-q"]))
     if has("pom.xml"):
-        checks.append(Check(name="maven", command=["mvn", "-q", "verify"], timeout_seconds=1200))
+        tool = "./mvnw" if has("mvnw") or has("mvnw.cmd") else "mvn"
+        checks.append(Check(name="maven", command=[tool, "-q", "verify"], timeout_seconds=1200))
     if has("build.gradle") or has("build.gradle.kts"):
-        checks.append(Check(name="gradle", command=["gradle", "check"], timeout_seconds=1200))
+        tool = "./gradlew" if has("gradlew") or has("gradlew.bat") else "gradle"
+        checks.append(Check(name="gradle", command=[tool, "check"], timeout_seconds=1200))
     if has("pubspec.yaml"):
         setup.append(Check(name="pub-get", command=["flutter", "pub", "get"]))
         checks.append(Check(name="analyze", command=["flutter", "analyze"]))
@@ -68,6 +70,26 @@ def suggest_checks(path: Path) -> tuple[list[Check], list[Check]]:
     if has("go.mod"):
         checks.append(Check(name="go-test", command=["go", "test", "./..."]))
     return setup, checks
+
+
+def suggest_paths(path: Path) -> Paths:
+    """Where this kind of project keeps its tests, so nobody has to move them."""
+    tests = list(Paths().tests)
+    if any((path / f).exists() for f in ("pom.xml", "build.gradle", "build.gradle.kts")):
+        tests += ["src/test/*", "*/src/test/*"]
+    if (path / "pubspec.yaml").exists():
+        tests += ["test/*", "integration_test/*"]
+    if (path / "go.mod").exists():
+        tests += ["*_test.go"]
+    if (path / "package.json").exists():
+        tests += ["test/*", "*__tests__/*", "*.test.*", "*.spec.*"]
+    return Paths(tests=list(dict.fromkeys(tests)))
+
+
+def with_usual_tests(cfg: ProjectConfig, repo: Path) -> ProjectConfig:
+    """Also count this build tool's standard test folders as tests, whatever forge.yaml lists."""
+    tests = list(dict.fromkeys(cfg.paths.tests + suggest_paths(repo).tests))
+    return cfg.model_copy(update={"paths": cfg.paths.model_copy(update={"tests": tests})})
 
 
 def inspect(folder: str) -> dict:
@@ -114,9 +136,9 @@ def save(db: DB, folder: str, name: str, setup: list[dict], checks: list[dict], 
         ours = ["-A"]
     known = load_project(repo) if (repo / "forge.yaml").exists() else None
     branch = known.base_branch if known else git(repo, "branch", "--show-current").strip() or "main"
-    paths = {"paths": known.paths} if known else {}
+    paths = known.paths if known else suggest_paths(repo)
     cfg = ProjectConfig(
-        name=name.strip() or repo.name, base_branch=branch, setup=setup, checks=checks, **paths
+        name=name.strip() or repo.name, base_branch=branch, setup=setup, checks=checks, paths=paths
     )
     if cfg != known:
         (repo / "forge.yaml").write_text(yaml.safe_dump(cfg.model_dump(), sort_keys=False), "utf-8")

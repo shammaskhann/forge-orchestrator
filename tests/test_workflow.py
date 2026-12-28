@@ -1,6 +1,13 @@
+import asyncio
 import json
+import sys
 
+import pytest
 from conftest import GOOD, REVIEW_OK, TESTS, TRIAGE, finding, plan, task
+
+from forge.checks import run_checks
+from forge.config import Check, ProjectConfig, load_project
+from forge.workspace import DELETE
 
 BAD = {"write": {"src/app.py": "BAD\n"}, "text": "x"}
 
@@ -113,3 +120,85 @@ def test_checks_failing_before_any_change_are_reported_to_user_and_planner(env):
     env.drive(run_id)
     assert any("already failing before any change: c" in s for s in env.said)
     assert "app.py is not GOOD" in env.log()[0]["prompt"]
+
+
+ABSENT = {"name": "maven", "command": ["no-such-build-tool", "verify"]}
+
+
+def test_missing_program_stops_before_any_agent_and_resume_uses_corrected_settings(env):
+    good = load_project(env.repo)
+    env.write_config(ABSENT)
+    env.commit()
+    run_id = env.start()
+    assert env.drive(run_id) == "blocked"
+    assert "no-such-build-tool" in env.run(run_id)["reason"] and not env.tries("cto")
+    env.db.run("UPDATE projects SET config = ?", good.model_dump_json())
+    env.orc().prepare_resume(run_id)
+    assert env.drive(run_id) == "waiting" and env.approve(run_id) == "waiting"
+
+
+def test_program_that_disappears_later_is_never_given_to_a_developer(env):
+    run_id = env.start()
+    env.drive(run_id)
+    cfg = load_project(env.repo).model_copy(update={"checks": [Check(**ABSENT)]})
+    env.db.update("workflow_runs", run_id, config=cfg.model_dump_json())
+    assert env.approve(run_id) == "blocked"
+    assert len(env.tries("cto")) == 1 and len(env.tries("backend-dev")) == 1
+
+
+def test_resume_checks_again_instead_of_repeating_an_impossible_fix(env):
+    """A real run: the only fix was in forge.yaml, so every attempt was rejected, also after Resume."""
+    nothing = {"write": {}, "text": "the fix is in forge.yaml"}
+    env.script(
+        cto=[plan(task("api", "backend-dev"), task("t", "test-engineer")), TRIAGE],
+        backend_dev=[BAD, {"write": {"forge.yaml": "x"}, "text": "x"}, nothing],
+    )
+    env.script("opencode", backend_dev=[nothing])
+    run_id, status = env.to_delivery()
+    assert status == "blocked"
+    assert {r["error_kind"] for r in env.tries("backend-dev")[1:]} == {"rejected"}
+    passing = Check(name="c", command=[sys.executable, "-c", ""])
+    cfg = load_project(env.repo).model_copy(update={"checks": [passing]})
+    env.db.run("UPDATE projects SET config = ?", cfg.model_dump_json())
+    tries = len(env.tries("backend-dev"))
+    env.orc().prepare_resume(run_id)
+    assert env.drive(run_id) == "waiting" and len(env.tries("backend-dev")) == tries
+    assert env.db.one("SELECT status FROM tasks WHERE kind = 'fix'")["status"] == "superseded"
+
+
+@pytest.mark.parametrize("tool", ["mvn", "./mvnw"])
+def test_the_projects_own_wrapper_is_used(tmp_path, monkeypatch, tool):
+    monkeypatch.setattr("forge.checks.search_path", lambda: "")
+    (tmp_path / "mvnw").write_text("#!/bin/sh\nexit 0\n")
+    (tmp_path / "mvnw").chmod(0o755)
+    (tmp_path / "mvnw.cmd").write_text("@exit /b 0\n")
+    cfg = ProjectConfig(name="p", checks=[Check(name="m", command=[tool, "-q", "verify"])])
+    [result] = asyncio.run(run_checks(cfg, tmp_path, tmp_path / "log", lambda: False))
+    assert result.passed, result.detail
+
+
+def test_standard_test_folders_count_even_if_the_project_lists_only_tests(env):
+    (env.repo / "pom.xml").write_text("<project/>")
+    env.commit()
+    env.script(test_engineer=[{"write": {"src/test/java/AppTests.java": "class A {}\n"}, "text": "t"}])
+    run_id, status = env.to_delivery()
+    assert status == "waiting" and len(env.tries("test-engineer")) == 1
+    assert env.branch_file(run_id, "src/test/java/AppTests.java")
+
+
+def test_agents_can_delete_files_only_inside_their_role(env):
+    (env.repo / "tests").mkdir()
+    (env.repo / "tests/test_old.py").write_text("def test(): pass\n")
+    env.commit()
+    gone = DELETE + "\n"
+    env.script(
+        test_engineer=[
+            {"write": {"tests/test_old.py": gone, "README.md": gone}, "text": "t"},
+            {"write": {"tests/test_old.py": gone}, "text": "t"},
+        ]
+    )
+    run_id, status = env.to_delivery()
+    assert status == "waiting"
+    assert [r["status"] for r in env.tries("test-engineer")] == ["failed", "succeeded"]
+    files = env.git("ls-tree", "-r", "--name-only", f"forge/{run_id}").split()
+    assert "README.md" in files and "tests/test_old.py" not in files

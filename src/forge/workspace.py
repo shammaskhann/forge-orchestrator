@@ -17,13 +17,17 @@ PROTECTED = [
 CHECK_CONFIG = [
     "ruff.toml", ".ruff.toml", "pytest.ini", "tox.ini", "setup.cfg", "mypy.ini", ".flake8", ".coveragerc",
     ".pre-commit-config.yaml", ".eslintrc*", "eslint.config.*", "jest.config.*", "vitest.config.*",
-    "playwright.config.*",
+    "playwright.config.*", "mvnw", "mvnw.cmd", "gradlew", "gradlew.bat", "maven-wrapper.*", "gradle-wrapper.*",
 ]  # fmt: skip
 # Writable only when the approved plan lists new dependencies.
 MANIFESTS = [
     "pyproject.toml", "requirements*.txt", "uv.lock", "poetry.lock", "package.json", "package-lock.json",
     "pnpm-lock.yaml", "yarn.lock", "pom.xml", "build.gradle*", "pubspec.*", "cargo.*", "go.mod", "go.sum",
 ]  # fmt: skip
+
+
+# Agents only have edit tools, so they mark a file for deletion with this as its whole content.
+DELETE = "FORGE-DELETE-THIS-FILE"
 
 
 class GitError(RuntimeError):
@@ -63,6 +67,11 @@ def snapshot(repo: Path) -> str:
 
 def _match(path: str, patterns: list[str]) -> bool:
     return any(fnmatch(path.lower(), p.lower()) for p in patterns)
+
+
+def _marked(path: Path) -> bool:
+    small = path.is_file() and path.stat().st_size < 100
+    return small and path.read_text("utf-8", errors="replace").strip() == DELETE
 
 
 def violations(files: list[str], writes: str, paths: Paths, allow_manifests: bool) -> list[str]:
@@ -121,10 +130,16 @@ class Workspace:
         return self._add(self.task_dir(key), self.task_branch(key), sha), sha
 
     def changed(self, cwd: Path) -> list[str]:
-        git(cwd, "add", "-A")
-        # No rename detection, so both the old and the new path are checked.
-        out = git(cwd, "diff", "--cached", "--name-only", "--no-renames", "-z")
-        return [f for f in out.split("\0") if f]
+        def names() -> list[str]:
+            git(cwd, "add", "-A")
+            # No rename detection, so both the old and the new path are checked.
+            out = git(cwd, "diff", "--cached", "--name-only", "--no-renames", "-z")
+            return [f for f in out.split("\0") if f]
+
+        marked = [cwd / f for f in names() if _marked(cwd / f)]
+        for path in marked:
+            path.unlink()
+        return names()
 
     def save_patch(self, cwd: Path, dest: Path) -> bool:
         if not (cwd / ".git").exists():

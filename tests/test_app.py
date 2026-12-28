@@ -3,19 +3,22 @@ import http.client
 import json
 import re
 import subprocess
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
+import psutil
 import pytest
 
 from forge import projects
+from forge import server as server_module
 from forge.activity import read_activity
 from forge.adapters.fake import Fake
 from forge.config import ROOT
 from forge.db import DB
 from forge.engine import drive
 from forge.server import Server
-from forge.workspace import GitError
+from forge.workspace import GitError, violations
 
 
 class Client:
@@ -231,6 +234,9 @@ def test_dead_worker_shows_as_interrupted(env, client):
         ({"uv.lock": "", "pyproject.toml": ""}, ["uv run --no-sync pytest -q"]),
         ({"Cargo.toml": ""}, ["cargo test"]),
         ({"go.mod": ""}, ["go test ./..."]),
+        ({"pom.xml": ""}, ["mvn -q verify"]),
+        ({"pom.xml": "", "mvnw": "", "mvnw.cmd": ""}, ["./mvnw -q verify"]),
+        ({"build.gradle.kts": "", "gradlew": ""}, ["./gradlew check"]),
         ({}, []),
     ],
 )  # fmt: skip
@@ -238,6 +244,15 @@ def test_checks_are_suggested(tmp_path, files, expected):
     for name, text in files.items():
         (tmp_path / name).write_text(text)
     assert [" ".join(c.command) for c in projects.suggest_checks(tmp_path)[1]] == expected
+
+
+def test_java_tests_stay_where_java_keeps_them(tmp_path):
+    (tmp_path / "pom.xml").write_text("")
+    paths = projects.suggest_paths(tmp_path)
+    for f in ("src/test/java/com/x/AppTests.java", "api/src/test/resources/a.yaml", "tests/x.py"):
+        assert violations([f], "tests", paths, False) == [] and violations([f], "code", paths, False)
+    assert violations(["src/main/java/com/x/App.java"], "tests", paths, False)
+    assert violations(["mvnw.cmd", ".mvn/wrapper/maven-wrapper.properties"], "code", paths, True)
 
 
 def test_plain_folder_becomes_a_repository_without_its_secrets(env, client, monkeypatch, tmp_path):
@@ -297,3 +312,15 @@ def test_activity_of_each_engine(tmp_path):
     part = {"tool": "write", "state": {"status": "completed", "input": {"filePath": path}}}
     assert steps("opencode", {"type": "tool_use", "part": part}) == [("edit", "src/a.py")]
     assert read_activity("claude", "") == [] and read_activity("claude", str(tmp_path / "none")) == []
+
+
+def test_a_server_from_before_an_update_is_replaced(env):
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        record = {"url": "http://x/", "pid": child.pid, "started": psutil.Process(child.pid).create_time()}
+        (env.home / "ui.json").write_text(json.dumps(record | {"code": server_module._code()}))
+        assert server_module.running_url() == "http://x/" and child.poll() is None
+        (env.home / "ui.json").write_text(json.dumps(record))
+        assert server_module.running_url() is None and child.wait(10) is not None
+    finally:
+        child.kill()

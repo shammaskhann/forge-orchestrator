@@ -176,7 +176,7 @@ function drawThread() {
   if (r.status === "blocked" || r.status === "interrupted") out.push(el("div", { class: "card bad" },
     el("h2", {}, r.status === "blocked" ? "Stopped, and needs you" : "Interrupted"),
     el("p", {}, r.status === "blocked" ? r.reason : "FORGE was closed or crashed during this run. Finished work is safe."),
-    el("div", { class: "acts" }, button("Resume", "resume"), /fix rounds/.test(r.reason) && button("Resume with more fix rounds", "resume", { more_fixes: true }, "second"), button("Cancel run", "cancel", {}, "second"))));
+    el("div", { class: "acts" }, button("Resume", "resume"), r.status === "blocked" && /check/i.test(r.reason) && el("button", { type: "button", class: "second", onclick: attempt(async () => setup(await api("project/inspect", { path: project().path }), true)) }, "Edit check commands"), /fix rounds/.test(r.reason) && button("Resume with more fix rounds", "resume", { more_fixes: true }, "second"), button("Cancel run", "cancel", {}, "second"))));
   if (r.status === "running") out.push(el("div", { class: "line" }, "Working. You can close this window; the run continues. ", button("Stop", "cancel", {}, "quiet")));
   box.replaceChildren(...out);
   if (atEnd) box.scrollTop = box.scrollHeight;
@@ -253,7 +253,7 @@ const openProject = attempt(async () => {
     if (path) await setup(await api("project/inspect", { path }));
   } finally { $("open").disabled = false; $("open").textContent = "Open a project"; }
 });
-function setup(info) {
+function setup(info, stay) {
   const d = $("setup"), lists = {};
   const row = (list, c = { name: "", command: [] }) => {
     const r = el("div", { class: "cmd" }, el("input", { type: "text", value: c.name, placeholder: "tests", "aria-label": "Name" }),
@@ -280,7 +280,7 @@ function setup(info) {
       if (!checks.length) throw new Error("Add at least one command that proves the project works, such as its tests.");
       if (!info.git && !git.checked) throw new Error("FORGE needs a git repository. Tick the box to create one.");
       const { id } = await api("project/save", { path: info.path, name: name.value, setup: read("setup"), checks, create_git: git.checked });
-      d.close(); await loadState(); pick(id);
+      d.close(); await loadState(); if (stay) toast("Saved. Resume uses the new commands."); else pick(id);
     } catch (e) { err.textContent = e.message; }
   };
   d.replaceChildren(el("div", {}, el("h2", { id: "setup-title" }, info.configured ? "Project settings" : "Set up this project"), el("p", {}, info.path),

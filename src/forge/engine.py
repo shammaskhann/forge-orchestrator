@@ -25,6 +25,7 @@ from .config import ProjectConfig, Settings, home
 from .db import DB, now
 from .models import Design, Finding, Plan, Review, Revision, Stage, Status, TaskStatus, Triage
 from .process import is_alive, kill_tree, run_process
+from .projects import with_usual_tests
 from .registry import load_agents, load_skills
 from .router import Router
 from .scheduler import MemoryGate, run_graph
@@ -110,8 +111,8 @@ class Orchestrator:
         self.db.update("workflow_runs", run_id, attachments=json.dumps(names))
 
     def create_run(self, project, request: str, files: list[tuple[str, bytes]] = ()) -> str:
-        cfg = ProjectConfig.model_validate_json(project["config"])
         repo = Path(project["path"])
+        cfg = with_usual_tests(ProjectConfig.model_validate_json(project["config"]), repo)
         if git(repo, "status", "--porcelain").strip():
             raise ForgeError(
                 f"{repo} has uncommitted changes. Commit or stash them, because agents start from a commit."
@@ -119,7 +120,7 @@ class Orchestrator:
         run_id = f"{datetime.now():%y%m%d}-{secrets.token_hex(2)}"
         self.db.insert(
             "workflow_runs", id=run_id, project_id=project["id"], request=request, stage=Stage.PLAN,
-            status=Status.RUNNING, base_sha=head(repo, cfg.base_branch), config=project["config"],
+            status=Status.RUNNING, base_sha=head(repo, cfg.base_branch), config=cfg.model_dump_json(),
             created_at=now(), updated_at=now(),
         )  # fmt: skip
         self.attach(run_id, files)
@@ -219,8 +220,24 @@ class Orchestrator:
             raise ForgeError(f"run {run_id} is waiting for you: {run['reason']}")
         if is_alive(run["owner_pid"], run["owner_started"]):
             raise ForgeError(f"run {run_id} is already running (pid {run['owner_pid']})")
+        # The commands may have been corrected since. Only the user can register them, never an agent.
+        current = ProjectConfig.model_validate_json(self.project(run)["config"])
+        cfg = self.config(run).model_copy(update={"setup": current.setup, "checks": current.checks})
+        extra = {"config": with_usual_tests(cfg, Path(self.project(run)["path"])).model_dump_json()}
+        failed_fix = self.db.one(
+            "SELECT 1 FROM tasks WHERE run_id = ? AND kind = 'fix' AND status = 'failed'", run_id
+        )
+        if failed_fix and any(not r.passed for r in self.checks(run_id)):
+            # The fix answered an old check result, and its cause may be gone. Look again instead of repeating it.
+            self.db.run(
+                """UPDATE tasks SET status = 'superseded'
+                   WHERE run_id = ? AND kind = 'fix' AND status IN ('failed', 'pending')""",
+                run_id,
+            )
+            extra |= {"stage": Stage.CHECK, "fix_round": max(0, run["fix_round"] - 1)}
         self.db.run("UPDATE tasks SET status = 'pending' WHERE run_id = ? AND status = 'failed'", run_id)
-        extra = {"fix_round": 0} if more_fixes else {}
+        if more_fixes:
+            extra["fix_round"] = 0
         self.db.update("workflow_runs", run_id, status=Status.RUNNING, reason="", **extra)
 
     # ---- main loop ---------------------------------------------------------------------------
@@ -343,7 +360,7 @@ class Orchestrator:
                 )
                 if result.error_kind in ENGINE_FAULTS:
                     break
-                if result.error_kind == "malformed":
+                if result.error_kind in ("malformed", "rejected"):
                     feedback = f"\n\n# Your previous attempt was rejected\n{result.error}\nCorrect this and do the task again."
         raise Blocked(f"{agent_id} could not finish. " + " | ".join(problems[-4:]))
 
@@ -391,7 +408,7 @@ class Orchestrator:
                 lines = [f"{'.'.join(map(str, x['loc'])) or 'answer'}: {x['msg']}" for x in e.errors()[:8]]
                 result = Result(error_kind="malformed", error="; ".join(lines), usage=result.usage)
             except Rejected as e:
-                result = Result(error_kind="malformed", error=str(e), usage=result.usage)
+                result = Result(error_kind="rejected", error=str(e), usage=result.usage)
         self.db.update(
             "agent_runs", attempt, status="failed" if result.error_kind else "succeeded", error_kind=result.error_kind,
             error=result.error, peak_mb=peak, usage=json.dumps(result.usage),
@@ -425,12 +442,21 @@ class Orchestrator:
             results = await run_checks(self.config(run), ws.main, log_dir, lambda: self._cancelled(run["id"]))
             ws.reset(ws.main)
             self._stop_if_cancelled(run["id"])
+            self._need_programs(results)  # before any agent spends time on work that cannot be checked
             self.artifact(run["id"], "checks", path.name, json.dumps([asdict(r) for r in results], indent=2))
             if failed := [r.name for r in results if not r.passed]:
                 self.note(
                     run["id"], "check", f"WARNING: already failing before any change: {', '.join(failed)}"
                 )
         return [r for r in self.checks(run["id"], path.name) if not r.passed]
+
+    def _need_programs(self, results: list[CheckResult]) -> None:
+        if missing := [r for r in results if r.missing]:
+            names = "; ".join(f"{r.name}: {r.detail}" for r in missing)
+            raise Blocked(
+                f"a check cannot start on this PC ({names}). Install the program, or correct the command in the "
+                "project settings, then resume"
+            )
 
     def _create_tasks(self, run_id: str, plan: Plan) -> None:
         ids = {}
@@ -529,8 +555,9 @@ class Orchestrator:
         )
         if not failed:
             return self._go(run_id, Stage.REVIEW)
+        self._need_programs(failed)
         self._check_fix_budget(run, f"checks still failing: {', '.join(r.name for r in failed)}")
-        result, _ = await self.call(run, "cto", prompts.triage(run, failed), cwd, schema=Triage)
+        result, _ = await self.call(run, "cto", prompts.triage(run, cfg, failed), cwd, schema=Triage)
         t: Triage = result.data
         if t.environment_problem:
             raise Blocked(f"checks fail because of the environment, not the code: {t.cause}")

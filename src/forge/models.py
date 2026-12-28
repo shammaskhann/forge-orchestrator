@@ -32,6 +32,7 @@ class TaskStatus(StrEnum):
     RUNNING = "running"
     DONE = "done"
     FAILED = "failed"
+    SUPERSEDED = "superseded"  # a fix that was dropped because the checks run again
 
 
 WriterAgent = Literal["backend-dev", "frontend-dev", "database-engineer", "test-engineer", "technical-writer"]
@@ -106,7 +107,9 @@ class Review(Answer):
 
 class Triage(Answer):
     cause: str
-    environment_problem: bool = Field(description="True only if no change to code or tests can fix this")
+    environment_problem: bool = Field(
+        description="True if the fix is outside the code and tests, e.g. a missing program or a wrong check command"
+    )
     code_instructions: str = Field(description="What to change in the code, or empty")
     test_instructions: str = Field(description="What to change in the tests, or empty")
 
