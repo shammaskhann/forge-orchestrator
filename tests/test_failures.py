@@ -191,10 +191,11 @@ def test_killed_mid_task_then_resumed(env):
     pid = wait_for(lambda: agent_pid(env, "test-engineer"))
     with pytest.raises(ForgeError, match="already running"):
         env.orc().prepare_resume(run_id)
-    for p in [psutil.Process(forge.pid), *psutil.Process(forge.pid).children()]:
-        if "fake_cli.py" not in " ".join(p.cmdline()):
-            p.kill()  # FORGE only; its agent is left behind, as in a real crash
-    forge.wait()
+    tree = [psutil.Process(forge.pid), *psutil.Process(forge.pid).children()]
+    killed = [p for p in tree if "fake_cli.py" not in " ".join(p.cmdline())]
+    for p in killed:
+        p.kill()  # FORGE only; its agent is left behind, as in a real crash
+    assert not psutil.wait_procs(killed, timeout=10)[1]  # the venv launcher and Python end separately
     env.orc().prepare_resume(run_id)
     assert env.drive(run_id) == "waiting"
     assert not psutil.pid_exists(pid)
