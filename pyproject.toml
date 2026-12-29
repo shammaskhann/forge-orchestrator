@@ -9,9 +9,11 @@ dependencies = [
     "pydantic>=2.12",
     "pyyaml>=6",
     "psutil>=5.9",
-    "mcp>=2.3,<3",
+    "mcp>=2.3,<2.4",  # mcp_client.py uses a few private parts of it
     "httpx2>=2.10,<3",
     "jsonschema>=4.20",
+    "referencing>=0.35",
+    "pywin32>=311; sys_platform == 'win32'",
 ]
 
 [project.scripts]

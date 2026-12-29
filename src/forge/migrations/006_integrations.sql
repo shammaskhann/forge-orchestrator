@@ -34,8 +34,8 @@ CREATE TABLE credential_refs (
 CREATE TABLE tool_approvals (
   id INTEGER PRIMARY KEY, status TEXT NOT NULL DEFAULT 'pending',         -- approved, rejected, expired, used
   integration_id TEXT NOT NULL, operation TEXT NOT NULL, risk TEXT NOT NULL, target TEXT NOT NULL DEFAULT '',
-  arguments TEXT NOT NULL, arguments_hash TEXT NOT NULL, config_hash TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
-  caller TEXT NOT NULL, run_id TEXT REFERENCES workflow_runs(id), task_id INTEGER REFERENCES tasks(id),
+  arguments TEXT NOT NULL, arguments_hash TEXT NOT NULL, config_hash TEXT NOT NULL,
+  schema_hash TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', caller TEXT NOT NULL, run_id TEXT REFERENCES workflow_runs(id), task_id INTEGER REFERENCES tasks(id),
   idempotency_key TEXT NOT NULL DEFAULT '', correlation_id TEXT NOT NULL,
   comment TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, expires_at TEXT NOT NULL, decided_at TEXT
 );

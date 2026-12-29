@@ -165,6 +165,14 @@ class SecretStore(Protocol):
         """Mask every stored value, also when encoded, and anything that looks like a credential."""
         ...
 
+    def redact_data(self, data: Any) -> Any:
+        """The same for JSON, and for every value whose key names a credential."""
+        ...
+
+    def contains_secret(self, text: str) -> bool:
+        """Whether a stored value is in the text, also when encoded."""
+        ...
+
 
 # ---- tools
 
