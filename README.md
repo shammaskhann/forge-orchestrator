@@ -25,7 +25,8 @@ next one when an engine is missing, signed out or out of quota. To sign in, run 
 1. **Open a project.** Pick any folder. FORGE suggests its setup and test commands; you confirm them.
 2. **Say what you want.** Paste, drop or attach images and files (up to 10, 10 MB each).
 3. **Approve the plan**, or type what should change.
-4. **Watch the agents.** Select one on the map to see only its steps. *Tasks* shows attempts, *Changes* the diff.
+4. **Watch the agents.** Select one on the map to see only its steps. *Tasks* shows attempts,
+   *Changes* the diff, and *Engines* how each engine did.
 5. **Merge the result**, accept it without merging, or ask for changes.
 
 Closing the window does not stop a run. The app's server listens only on this PC and stops after an hour without use.
@@ -64,6 +65,11 @@ FORGE uses the project's own wrapper. If a program is missing altogether, the ru
 | `forge reject <run> --reason "..."` | Send a plan or a result back |
 | `forge resume <run>` | Continue after a crash, a restart or a stop. `--more-fixes` allows more fix rounds |
 | `forge cancel <run>` | Stop, keeping finished work on the run's branch |
+| `forge engines` | Which engines are ready, what each can do, and which work goes to which |
+| `forge metrics [run]` | Success on the first try, retries, tokens and time for each engine |
+| `forge events <run>` | Every step of every attempt: checks passed or failed, and what FORGE did next |
+| `forge bench` | Compare engines on 12 fixed tasks. Uses your quota; see [the benchmark](docs/BENCHMARK.md) |
+| `forge clean-logs` | Delete old logs of finished runs |
 | `forge agents`, `forge skills` | List the workforce |
 
 ## Settings
@@ -77,6 +83,12 @@ max_fix_rounds: 2
 engines:
   claude: {model: sonnet}
   antigravity: {enabled: false}
+routing:                   # which engine does which work, best first
+  profiles:
+    documentation: {preferred: claude, fallback: [opencode]}
+retry:
+  max_attempts: 2          # tries on one engine before moving to the next
+context_budget_tokens: 8000   # repository text sent with each task, estimated
 ```
 
 Agents are in `agents/*.yaml` and their know-how in `skills/*/SKILL.md`. Edit them freely.
@@ -86,6 +98,8 @@ Agents are in `agents/*.yaml` and their know-how in `skills/*/SKILL.md`. Edit th
 - **Tests run agent-written code with your Windows user's rights.** Do not use FORGE on repositories you don't trust.
 - Agents have no shell and are held to their allowed files, but Antigravity can read files outside the repository.
 - Code and prompts go to the engines' cloud services.
+- `.env` files, keys and known credential patterns are kept out of prompts and records. This is a safety net, not a
+  guarantee.
 - One run at a time.
 
 More: [architecture](docs/ARCHITECTURE.md), [engine test results](docs/ENGINES.md).

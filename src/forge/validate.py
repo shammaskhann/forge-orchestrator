@@ -202,3 +202,19 @@ def run_gates(
         if gates[-1].passed is False:
             break
     return gates
+
+
+def proven_by_checks(unmet: str, criteria: list[str], passed: list[str]) -> bool:
+    """Whether a criterion the reviewer could not confirm only says that a command FORGE ran must pass.
+
+    Reviewers have no shell and may call such a criterion unmet because they could not run it. The planned
+    criterion must say nothing beyond "<command> passes", so any wider claim stays with the reviewer.
+    """
+
+    def plain(text: str) -> str:
+        return " ".join(text.replace("`", "").split()).strip(" .").lower()
+
+    simple = {f"{plain(command)} {verb}" for command in passed for verb in ("passes", "succeeds")}
+    return any(
+        plain(c) in simple and re.match(re.escape(plain(c)) + r"(?!\w)", plain(unmet)) for c in criteria
+    )

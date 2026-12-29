@@ -273,6 +273,16 @@ def test_plain_folder_becomes_a_repository_without_its_secrets(env, client, monk
     assert sorted(tracked) == [".gitignore", "a.py", "forge.yaml"]
 
 
+def test_a_folder_ignored_by_its_parent_repository_is_its_own_project(env):
+    (env.repo / ".gitignore").write_text("sandbox/\n")
+    ignored, tracked = env.repo / "sandbox/new", env.repo / "part"
+    ignored.mkdir(parents=True)
+    tracked.mkdir()
+    info = projects.inspect(str(ignored))
+    assert info["path"] == str(ignored.resolve()) and info["git"] is False
+    assert projects.inspect(str(tracked))["path"] == str(env.repo.resolve())
+
+
 def test_saving_a_project_commits_only_its_config(env, client):
     (env.repo / "mine.txt").write_text("draft")
     env.git("add", "mine.txt")

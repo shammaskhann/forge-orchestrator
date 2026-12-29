@@ -32,7 +32,7 @@ from .projects import with_usual_tests
 from .registry import load_agents, load_skills
 from .router import Router
 from .scheduler import MemoryGate, ResourceGuard, run_graph
-from .validate import check_acceptance, check_tests
+from .validate import check_acceptance, check_tests, proven_by_checks
 from .workspace import GitError, MergeConflict, Workspace, git, head
 
 CODE_AGENTS = ("backend-dev", "frontend-dev", "database-engineer")
@@ -543,6 +543,12 @@ class Orchestrator:
         )
         review, engine = done.data, done.engine
         criteria = Plan.model_validate_json(run["plan"]).acceptance_criteria
+        cfg = self.config(run)
+        passed = {c.name for c in checks if c.passed}
+        commands = [" ".join(c.command) for c in cfg.setup + cfg.checks if c.name in passed]
+        proven = [c for c in review.criteria_not_met if proven_by_checks(c, criteria, commands)]
+        review.criteria_met += proven
+        review.criteria_not_met = [c for c in review.criteria_not_met if c not in proven]
         gates = [
             check_tests(checks),
             check_acceptance(criteria, review.criteria_met, review.criteria_not_met),

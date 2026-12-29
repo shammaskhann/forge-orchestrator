@@ -3,10 +3,11 @@ import json
 import sys
 
 import pytest
-from conftest import GOOD, REVIEW_OK, TESTS, TRIAGE, finding, plan, task
+from conftest import DEFAULT_PLAN, GOOD, REVIEW_OK, TESTS, TRIAGE, finding, plan, task
 
 from forge.checks import run_checks
 from forge.config import Check, ProjectConfig, load_project
+from forge.validate import proven_by_checks
 from forge.workspace import DELETE
 
 BAD = {"write": {"src/app.py": "BAD\n"}, "text": "x"}
@@ -75,6 +76,25 @@ def test_unmet_criterion_counts_as_serious(env):
     env.script(code_reviewer=[unmet, REVIEW_OK], backend_dev=[GOOD, again])
     run_id, _ = env.to_delivery()
     assert env.run(run_id)["fix_round"] == 1
+
+
+def test_a_check_that_passed_is_not_unmet_because_the_reviewer_could_not_run_it(env):
+    command = " ".join(load_project(env.repo).checks[0].command)
+    planned, unmet = json.loads(json.dumps(DEFAULT_PLAN)), json.loads(json.dumps(REVIEW_OK))
+    planned["data"]["acceptance_criteria"] = ["c1", f"`{command}` passes."]
+    unmet["data"]["criteria_not_met"] = [f"{command} passes - not run by this reviewer"]
+    env.script(cto=[planned], code_reviewer=[unmet])
+    run_id, status = env.to_delivery()
+    assert status == "waiting" and env.run(run_id)["fix_round"] == 0
+
+
+def test_only_a_plain_command_criterion_is_settled_by_a_check():
+    command, note = "uv run pytest -q", "uv run pytest -q passes - not run by this reviewer"
+    wider = "`uv run pytest -q` passes and covers logins"
+    assert proven_by_checks(note, ["`uv run pytest -q` passes."], [command])
+    assert not proven_by_checks(note, ["`uv run pytest -q` passes."], [])  # the check did not pass
+    assert not proven_by_checks(wider, [wider], [command])
+    assert not proven_by_checks("titles are escaped", ["titles are escaped"], [command])
 
 
 def test_open_questions_pause_until_answered(env):

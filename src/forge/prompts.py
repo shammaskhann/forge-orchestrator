@@ -210,4 +210,6 @@ Judge it against the requirements, not against what its author says. Cover corre
   is a blocker.
 - Report only problems you confirmed in the code, each with its file. An empty list is a valid result.
 - List each acceptance criterion as met or not met. Put it under not met only if you can point to the gap.
+- FORGE itself ran the checks listed above, so their results are facts. You cannot run commands and need not: never
+  report that you could not run a check, and treat a criterion that a check passes as met when it passed.
 """

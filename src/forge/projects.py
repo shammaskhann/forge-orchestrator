@@ -26,10 +26,14 @@ target/
 
 
 def _repo_root(path: Path) -> Path | None:
+    """The repository this folder belongs to. A folder that its parent repository ignores is on its own."""
     try:
-        return Path(git(path, "rev-parse", "--show-toplevel").strip()).resolve()
+        root = Path(git(path, "rev-parse", "--show-toplevel").strip()).resolve()
     except GitError:
         return None
+    if root != path.resolve() and git(root, "check-ignore", str(path.resolve()), check=False).strip():
+        return None
+    return root
 
 
 def suggest_checks(path: Path) -> tuple[list[Check], list[Check]]:
