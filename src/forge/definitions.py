@@ -102,6 +102,7 @@ class Agent(Strict):
     skills: list[str] = []  # sent when they fit the work
     timeout_minutes: int = Field(20, gt=0)
     max_attempts: int | None = Field(None, ge=1)  # per engine; can only lower the setting
+    max_parallel_runs: int | None = Field(None, ge=1)  # of this agent; can only lower the settings
     instructions: str = Field(min_length=1)
     definition_path: str = ""
     content_hash: str = ""

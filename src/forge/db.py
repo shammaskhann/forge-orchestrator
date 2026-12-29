@@ -85,11 +85,19 @@ class DB:
 
 
 class _Tx:
+    """A transaction. One inside another is a savepoint, so a step can be used alone or as part of a larger one."""
+
     def __init__(self, conn: sqlite3.Connection):
         self.conn = conn
 
     def __enter__(self):
-        self.conn.execute("BEGIN IMMEDIATE")
+        self.inner = self.conn.in_transaction
+        self.conn.execute("SAVEPOINT step" if self.inner else "BEGIN IMMEDIATE")
 
     def __exit__(self, exc_type, *_):
-        self.conn.execute("ROLLBACK" if exc_type else "COMMIT")
+        if self.inner:
+            if exc_type:
+                self.conn.execute("ROLLBACK TO step")
+            self.conn.execute("RELEASE step")
+        else:
+            self.conn.execute("ROLLBACK" if exc_type else "COMMIT")

@@ -3,17 +3,50 @@
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from typing import Literal
 
 import psutil
 
 from .config import Settings
+from .models import Resource
 
 Kind = Literal["agent", "light", "heavy"]
 
 
 def free_mb() -> int:
     return psutil.virtual_memory().available // 2**20
+
+
+@dataclass(frozen=True)
+class Candidate:
+    """A task as the scheduler sees it. It knows nothing of engines or of what agents are called for."""
+
+    id: int
+    key: str
+    agent: str = ""  # empty when FORGE does the work itself or the agent is chosen later
+    resource: Resource = Resource.STANDARD
+    writes: str | None = None  # code, tests or docs. Roles cannot write each other's files (gate G3)
+    files: tuple[str, ...] = ()  # patterns it is expected to change; empty means not known
+    exclusive: bool = False  # works in the run's main worktree, so nothing may run beside it
+    path_length: int = 1  # tasks in the longest chain that starts here
+    priority: int = 0
+    passed_over: int = 0  # times a later-ranked task was started instead
+
+
+@dataclass(frozen=True)
+class Limits:
+    total: int = 1
+    heavy: int = 1
+    agents: dict[str, int] = field(default_factory=dict)  # agent -> its own max_parallel_runs
+    patience: int = 3  # a task passed over this often goes first
+
+
+def pick(
+    ready: list[Candidate], running: list[Candidate], limits: Limits
+) -> tuple[list[Candidate], dict[int, str]]:
+    """What to start now, best first, and for each task left waiting the reason in plain words."""
+    raise NotImplementedError
 
 
 async def run_graph(

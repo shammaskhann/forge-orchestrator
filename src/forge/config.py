@@ -23,6 +23,7 @@ class EngineSettings(Strict):
     enabled: bool = True
     path: str | None = None
     model: str | None = None
+    max_processes: int | None = Field(None, ge=1)  # of this engine at once; None: only the limits below
 
 
 # Antigravity stands where Gemini CLI would: Gemini CLI no longer serves Google AI Pro accounts.
@@ -84,6 +85,14 @@ class Settings(Strict):
     max_coding_agents: int = Field(1, ge=1)
     max_light_workers: int = Field(1, ge=1)  # agents that only write docs or tests
     max_heavy_checks: int = Field(1, ge=1)  # builds and test runs
+    max_parallel_tasks: int | None = Field(None, ge=1)  # of any kind; None means max_coding_agents
+    max_graph_tasks: int = Field(60, ge=1)  # fix rounds included
+    max_graph_depth: int = Field(12, ge=1)  # of the planned tasks
+    lease_seconds: int = Field(60, ge=3)  # how long a task stays claimed without a sign of life
+    # Nothing more starts beside running work while the PC is this busy. 0 turns a limit off.
+    max_cpu_percent: int = Field(90, ge=0, le=100)
+    max_processes: int = Field(0, ge=0)
+    min_free_disk_mb: int = Field(500, ge=0)  # below this nothing starts at all
     min_free_mb: int = Field(1000, ge=0)  # 0 turns memory waiting off
     memory_reserve_mb: int = Field(300, ge=0)  # kept free on top of what an engine is expected to use
     engine_memory_mb: dict[Engine, int] = {}
