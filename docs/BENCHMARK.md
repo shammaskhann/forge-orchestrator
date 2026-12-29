@@ -126,3 +126,70 @@ Where it differs from the judgement in the cases:
 The cases are few and written by hand, so read the figures as a regression check, not as a general accuracy.
 
 The 12 engine tasks above were not run again after skill selection was added, so their results are from before it.
+
+## Workflow benchmark
+
+Measures the orchestrator, not the models. Eleven fixed workflows run on the scripted engine, each with a
+known end state and known files on the branch, in a throwaway `FORGE_HOME` and repository. It costs no
+quota. Repeat it with `uv run python -m forge.bench_workflow` (`--only success,pause`, `--out FILE`).
+
+The KPIs are read from each scenario's database. Several scenarios fail, stop or refuse on purpose, so the
+rates below are a baseline to compare against, not a score: only the completion rate should be 100%.
+
+- **First pass**: build and fix tasks that succeeded with one attempt, of those attempted. **Final
+  acceptance**: build and fix tasks that ended succeeded, of all of them, never-started ones included.
+- **Tokens** reported by the scripted engine are fixed numbers (1,000 in, 100 out per attempt), so they
+  check the sums and say nothing about cost. An interrupted or cancelled attempt has no figure, and the
+  parallel scenario reports none. Runs with any unknown are left out of tokens per accepted task.
+- **Critical-path duration**: the time a run was running, without waiting for the user or being paused.
+  Event timestamps are whole seconds, and the time depends on the PC and what else it runs.
+- **Human intervention**: runs where the user did more than approve the plan and the delivery.
+- **Full history**: what each prompt would cost if every earlier prompt and answer of the run were sent
+  with it. Both sides are estimates at four bytes per token. Scripted answers are tiny, so real answers
+  would change both figures.
+
+### 30 December 2026, commit c6093ed with uncommitted changes
+
+| KPI | Result |
+| --- | --- |
+| Workflow completion rate (ended in the expected state) | 100% |
+| Task first-pass success (build and fix tasks) | 85% |
+| Final acceptance rate (of all build and fix tasks) | 89% |
+| Retry rate (tasks with more than one attempt) | 8% |
+| Retries by failure category | engine 1, interrupted 1, invalid_output 1, rate_limit 1 |
+| Reported tokens, input and output (scripted) | 61,600 |
+| Attempts with unknown usage | 9 of 65 |
+| Tokens per accepted task (scripted, runs with no unknown) | 2,782 |
+| Critical-path duration, median and longest | 18 s, 25 s |
+| Recovery correctness (interrupted tasks accepted exactly once) | 100% of 1 |
+| Human intervention rate (runs) | 36% |
+
+| Scenario | Expected | Ended | As expected | Seconds |
+| --- | --- | --- | --- | --- |
+| three specialists succeed | delivered | delivered | yes | 18 |
+| two code tasks in parallel | delivered | delivered | yes | 20 |
+| failing check, one fix round | delivered | delivered | yes | 21 |
+| serious review finding fixed | delivered | delivered | yes | 27 |
+| rate limit, other engine | delivered | delivered | yes | 22 |
+| malformed answer repaired | delivered | delivered | yes | 22 |
+| FORGE killed mid-task, resumed | delivered | delivered | yes | 20 |
+| optional task fails | delivered | delivered | yes | 19 |
+| refused task never runs | delivered | delivered | yes | 16 |
+| pause and resume | delivered | delivered | yes | 17 |
+| cancel mid-task | cancelled | cancelled | yes | 11 |
+
+Prompt tokens (estimated) of the three-specialist run, against sending the full history:
+
+| Task | Agent | Sent | Full history | Saved |
+| --- | --- | --- | --- | --- |
+| plan | cto | 706 | 706 | 0% |
+| _design | architect | 447 | 1280 | 65% |
+| api | backend-dev | 880 | 2180 | 60% |
+| tests | test-engineer | 688 | 2872 | 76% |
+| docs | technical-writer | 612 | 3490 | 82% |
+| _review-1 | code-reviewer | 616 | 4110 | 85% |
+| all |  | 3949 | 14638 | 73% |
+
+Estimated tokens per accepted task, prompts and answers: 1,377 sent, 4,940 with full history (3 accepted tasks).
+
+11 scenarios in 83 s.

@@ -5,7 +5,7 @@ import json
 import pytest
 from conftest import DESIGN, GOOD, TESTS, TRIAGE, plan, task
 
-from forge.engine import ForgeError
+from forge.engine import ForgeError, Orchestrator
 from forge.models import Status, TaskStatus
 
 DOCS = {"write": {"README.md": "docs\n"}, "text": "docs"}
@@ -89,22 +89,38 @@ def test_a_risky_task_runs_only_after_its_own_approval(env):
     payload = json.loads(asked["payload"])
     assert asked["kind"] == "task" and payload["files"] == ["src/app.py"]
     assert payload["risk"] == "high" and payload["choices"] and payload["reason"] and payload["action"]
-    assert env.approve(run_id) == "waiting" and len(env.tries("backend-dev")) == 1
+    with pytest.raises(ForgeError, match="--task api"):  # a yes meant for the plan must not start it
+        env.approve(run_id)
+    assert env.approve(run_id, task="api") == "waiting" and len(env.tries("backend-dev")) == 1
     assert env.orc().pending(run_id)["kind"] == "delivery"
 
 
 def test_a_refused_task_stays_blocked_until_it_is_approved(env):
     env.script(cto=[risky()])
     run_id, _ = env.to_delivery()
-    env.orc().reject(run_id, "too dangerous")
+    env.orc().reject(run_id, "too dangerous", "api")
     assert env.drive(run_id) == "blocked" and "too dangerous" in env.run(run_id)["reason"]
     env.orc().prepare_resume(run_id)
     assert env.drive(run_id) == "blocked" and not env.tries("backend-dev")
     env.orc().retry_task(run_id, "api")
     assert env.drive(run_id) == "waiting" and not env.tries("backend-dev")
-    assert env.approve(run_id) == "waiting" and env.tries("backend-dev")
+    assert env.approve(run_id, task="api") == "waiting" and env.tries("backend-dev")
     said = [a["status"] for a in env.db.all("SELECT * FROM approvals WHERE task_id IS NOT NULL ORDER BY id")]
     assert said == ["rejected", "approved"]
+
+
+def test_an_answer_given_as_forge_lets_go_is_not_lost(env, monkeypatch):
+    run_id = env.start()
+    release, answered = Orchestrator._released, []
+
+    def slow(orc, run):
+        if orc.pending(run) and not answered:
+            answered.append(env.orc().approve(run))
+        return release(orc, run)
+
+    monkeypatch.setattr(Orchestrator, "_released", slow)
+    assert env.drive(run_id) == "waiting" and answered == [False]  # this process went on by itself
+    assert env.orc().pending(run_id)["kind"] == "delivery"
 
 
 def test_an_optional_task_may_fail_or_be_refused(env):

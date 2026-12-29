@@ -194,7 +194,7 @@ def test_killed_mid_task_then_resumed(env):
     env.drive(run_id)
     env.orc().approve(run_id)
     forge = background(env, run_id)
-    pid = wait_for(lambda: agent_pid(env, "test-engineer"))
+    agent = psutil.Process(wait_for(lambda: agent_pid(env, "test-engineer")))
     with pytest.raises(ForgeError, match="already running"):
         env.orc().prepare_resume(run_id)
     tree = [psutil.Process(forge.pid), *psutil.Process(forge.pid).children()]
@@ -204,7 +204,7 @@ def test_killed_mid_task_then_resumed(env):
     assert not psutil.wait_procs(killed, timeout=10)[1]  # the venv launcher and Python end separately
     env.orc().prepare_resume(run_id)
     assert env.drive(run_id) == "waiting"
-    assert not psutil.pid_exists(pid)
+    assert not agent.is_running()
     assert len(env.tries("backend-dev")) == 1  # finished work is not redone
     assert [r["status"] for r in env.tries("test-engineer")] == ["interrupted", "succeeded"]
     assert list((env.home / "runs" / run_id).glob("t-interrupted-*.patch"))
@@ -230,10 +230,10 @@ def test_cancel_from_another_process_stops_the_agent(env):
     env.script(cto=[DEFAULT_PLAN | {"sleep": 30}])
     run_id = env.start()
     forge = background(env, run_id)
-    pid = wait_for(lambda: agent_pid(env, "cto"))
+    agent = psutil.Process(wait_for(lambda: agent_pid(env, "cto")))
     env.orc().cancel(run_id)
     assert forge.communicate(timeout=20)[0].strip().endswith("cancelled")
-    assert not psutil.pid_exists(pid)
+    assert not agent.is_running()
 
 
 @pytest.mark.parametrize("how", ["timeout", "cancel"])

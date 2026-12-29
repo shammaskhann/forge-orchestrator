@@ -208,6 +208,9 @@ class Orchestrator:
         if (asked := self.pending(run_id, task)) is None:
             about = f"about task {task}" if task else f"(status: {self.row(run_id)['status']})"
             raise ForgeError(f"run {run_id} is not waiting for approval {about}")
+        if asked["kind"] == "task" and not task:  # an answer meant for something else must not let it run
+            key = self.db.one("SELECT key FROM tasks WHERE id = ?", asked["task_id"])["key"]
+            raise ForgeError(f"run {run_id} asks about task {key}; name it with --task {key}")
         return asked
 
     def approve(
@@ -250,7 +253,7 @@ class Orchestrator:
             self.workspace(run).close()
             target = f"merged into {self.config(run).base_branch}" if merge else f"ready on forge/{run_id}"
             self.note(run_id, "run", f"delivered: {target}")
-        return kind != "delivery" and not self._working(run)
+        return kind != "delivery" and not self._working(self.row(run_id))
 
     def reject(self, run_id: str, reason: str, task: str | None = None) -> bool:
         """Refuse what was asked. Returns True if the workflow should continue."""
@@ -271,7 +274,7 @@ class Orchestrator:
                 state = {"stage": Stage.PLAN, "notes": f"{run['notes']}\nPlan feedback: {reason}"}
             if run["status"] == Status.WAITING:
                 self.state.workflow(run_id, Status.RUNNING, actor="user", **state)
-        return not self._working(run)
+        return not self._working(self.row(run_id))
 
     def _refuse(self, task_id: int, reason: str) -> None:
         """A refused task never runs. Work that can do without it goes on; the rest stays blocked."""
@@ -368,7 +371,7 @@ class Orchestrator:
     def _continue(self, run, **values) -> None:
         if run["status"] == Status.RUNNING:  # its process has gone, so there is no change of state to make
             self.db.update("workflow_runs", run["id"], reason="", **values)
-            self.state.event(run["id"], "workflow_resumed", actor="user", after="an interruption")
+            self.state.event(run["id"], "workflow_resumed", actor="user", cause="an interruption")
         else:
             self.state.workflow(run["id"], Status.RUNNING, actor="user", recover=True, **values)
 
@@ -513,7 +516,8 @@ class Orchestrator:
             self._recover(self.row(run_id))
             with self.db.tx():
                 self.graphs.adopt(self.row(run_id))
-            while (run := self.row(run_id))["status"] == Status.RUNNING:
+            while not self._released(run_id):
+                run = self.row(run_id)
                 self.stop_if_cancelled(run_id)
                 await (self._advance(run_id) if run["graph_version"] else self._plan(run))
         except Cancelled:
@@ -531,11 +535,7 @@ class Orchestrator:
             raise
         finally:
             alive.cancel()
-            me = psutil.Process(os.getpid())
-            self.db.run(
-                "UPDATE workflow_runs SET owner_pid = NULL, owner_started = NULL WHERE id = ? AND owner_pid = ?",
-                run_id, me.pid,
-            )  # fmt: skip
+            self._release(run_id)
         return self.row(run_id)["status"]
 
     def _block(self, run_id: str, reason: str) -> None:
@@ -554,6 +554,20 @@ class Orchestrator:
                 raise ForgeError(f"run {other} is active; wait for it or cancel it")
             me = psutil.Process(os.getpid())
             self.db.update("workflow_runs", run_id, owner_pid=me.pid, owner_started=me.create_time())
+
+    def _release(self, run_id: str) -> None:
+        self.db.run(
+            "UPDATE workflow_runs SET owner_pid = NULL, owner_started = NULL WHERE id = ? AND owner_pid = ?",
+            run_id, os.getpid(),
+        )  # fmt: skip
+
+    def _released(self, run_id: str) -> bool:
+        """Let go of a run that needs the user. In one step, so an answer given just now is not left unread."""
+        with self.db.tx():
+            if self.row(run_id)["status"] == Status.RUNNING:
+                return False
+            self._release(run_id)
+        return True
 
     def _recover(self, run) -> None:
         """Clean up after a crash: stop leftover agents, keep committed work, retry the rest.
