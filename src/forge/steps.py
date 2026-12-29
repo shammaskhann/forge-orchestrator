@@ -241,7 +241,7 @@ class Steps:
         if over := orc.over_fix_budget(run, f"checks still failing: {', '.join(r.name for r in failed)}"):
             done.summary = over
             return done
-        done.then = [follow_up("triage", orc.next_number(run_id, "triage"), task["key"])]
+        done.then = [follow_up("triage", orc.graphs.next_number(run_id, "triage"), task["key"])]
         done.why = f"{task['key']} failed"
         return done
 
@@ -388,14 +388,14 @@ class Steps:
     def _fixes(self, run, task, areas: dict[str, str]) -> dict:
         """The next revision of the graph: one fix for each agent, then the checks, review and report again."""
         orc, run_id, nodes = self.orc, run["id"], []
-        first = orc.next_number(run_id, "fix")
+        first = orc.graphs.next_number(run_id, "fix")
         texts: dict[str, tuple[str, str]] = {}
         for area, text in areas.items():
             agent = self._fixer(run, area)
             texts[agent] = (texts[agent][0] + "\n" + text, area) if agent in texts else (text, area)
         for n, (agent, (text, area)) in enumerate(texts.items(), first):
             nodes.append(fix_node(n, agent, text, area, task["key"]))
-        then = nodes + orc.finish(run_id, nodes)
+        then = nodes + orc.graphs.finish(run_id, nodes)
         number = run["fix_round"] + 1
         orc.note(run_id, "fix", f"fix round {number}: {', '.join(texts)}")
         return {"then": then, "why": f"fix round {number}", "values": {"fix_round": number}}

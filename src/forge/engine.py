@@ -28,7 +28,8 @@ from .contract import ContextPack, ErrorCategory, ExecutionResult, SkillReferenc
 from .db import DB, now
 from .definitions import Agent, Composed, Work
 from .execution import Assignment, Blocked, Cancelled, ExecutionService, ForgeError, Outcome
-from .graph import Dependency, TaskGraph, TaskNode, TaskState, path_lengths, resolve, validate_graph
+from .graph import Dependency, TaskGraph, path_lengths, resolve, validate_graph
+from .graph_store import REFUSED, GraphStore
 from .models import (
     TASK_FINAL,
     TASK_LEASED,
@@ -45,14 +46,14 @@ from .models import (
     TaskStatus,
     plan_model,
 )
-from .plans import WORK, build_graph, finish_steps, follow_up, plan_problems, step_key
+from .plans import WORK, build_graph, follow_up, plan_problems
 from .process import is_alive, kill_tree
 from .projects import project_stack, with_usual_tests
 from .registry import Registry, RegistryError
 from .registry_store import RegistryStore
 from .router import Router
 from .scheduler import Candidate, Limits, MemoryGate, ResourceGuard, run_graph
-from .select import match_agents, pick_agent, select_skills
+from .select import pick_agent, select_skills
 from .state import LeaseLost, StateService
 from .steps import Done, Steps
 from .workspace import GitError, MergeConflict, Workspace, git, head
@@ -61,7 +62,6 @@ STAGE_OF = {
     "design": Stage.DESIGN, "build": Stage.BUILD, "fix": Stage.BUILD, "check": Stage.CHECK, "triage": Stage.CHECK,
     "review": Stage.REVIEW, "report": Stage.REPORT, "revise": Stage.REVISE,
 }  # fmt: skip
-REFUSED = "approval_rejected"  # tasks.failure of a task the user said no to
 PAUSED = "paused by you; `forge resume` continues"
 EXTRA = set(PlanTask.model_fields) - set(AskedTask.model_fields)  # what only a user can set on a task
 
@@ -82,6 +82,7 @@ class Orchestrator:
         self.router = Router(db, adapters or all_adapters(settings), settings.quota_cooldown_minutes)
         self.guard = ResourceGuard(settings, gate)
         self.service = ExecutionService(db, settings, self.router, self.guard)
+        self.graphs = GraphStore(db, self.state, settings, self.registry)
         self.steps = Steps(self)
 
     @property
@@ -95,9 +96,6 @@ class Orchestrator:
         if row is None:
             raise ForgeError(f"no run called {run_id}")
         return row
-
-    def tasks(self, run_id: str) -> list:
-        return self.db.all("SELECT * FROM tasks WHERE run_id = ? ORDER BY id", run_id)
 
     def project(self, run):
         return self.db.one("SELECT * FROM projects WHERE id = ?", run["project_id"])
@@ -245,7 +243,7 @@ class Orchestrator:
                 self.state.workflow(run_id, Status.DELIVERED, reason=how, actor="user", **notes)
             else:
                 if kind == "plan":
-                    self._start_graph(run)
+                    self.graphs.start(run)
                 go_on = Status.RUNNING if start or kind == "questions" else Status.READY
                 self.state.workflow(run_id, go_on, actor="user", **notes)
         if kind == "delivery":
@@ -265,9 +263,9 @@ class Orchestrator:
             elif asked["kind"] == "delivery":
                 # Later agents, the reviewer included, must see the decision. It also earns new fix rounds.
                 state = {"notes": f"{run['notes']}\nDelivery rejected: {reason}", "fix_round": 0}
-                self._adopt(run)
-                node = follow_up("revise", self.next_number(run_id, "revise"))
-                self._extend(run_id, [node], "the user rejected the delivery", author="user")
+                self.graphs.adopt(run)
+                node = follow_up("revise", self.graphs.next_number(run_id, "revise"))
+                self.graphs.extend(run_id, [node], "the user rejected the delivery", author="user")
                 state["stage"] = Stage.REVISE
             else:
                 state = {"stage": Stage.PLAN, "notes": f"{run['notes']}\nPlan feedback: {reason}"}
@@ -308,13 +306,13 @@ class Orchestrator:
 
     def _finish_cancel(self, run) -> None:
         run_id, ws = run["id"], self.workspace(run)
-        for t in self.tasks(run_id):
+        for t in self.graphs.tasks(run_id):
             if t["kind"] in WORK and t["status"] in TASK_LIVE:
                 self.save_partial(run_id, ws, t, "cancelled")
         with self.db.tx():
             for a in self.db.all("SELECT id FROM approvals WHERE run_id = ? AND status = 'pending'", run_id):
                 self.state.decide(a["id"], ApprovalStatus.CANCELLED)
-            for t in self.tasks(run_id):
+            for t in self.graphs.tasks(run_id):
                 if t["status"] not in TASK_FINAL:
                     self.state.task(
                         t["id"], TaskStatus.CANCELLED, reason="the run was cancelled", actor="user"
@@ -327,7 +325,7 @@ class Orchestrator:
                 recover=True,
                 pause_requested=0,
             )
-        for t in self.tasks(run_id):
+        for t in self.graphs.tasks(run_id):
             if t["kind"] in WORK:
                 ws.drop_task(t["key"])
         ws.close()
@@ -350,7 +348,7 @@ class Orchestrator:
         )
         values = {"config": with_usual_tests(cfg, Path(self.project(run)["path"])).model_dump_json()}
         with self.db.tx():
-            self._adopt(run)
+            self.graphs.adopt(run)
             values |= self._retry_failed(run)
             if more_fixes:
                 values["fix_round"] = 0
@@ -377,7 +375,7 @@ class Orchestrator:
     def _retry_failed(self, run) -> dict:
         """Put failed tasks back in line. Returns changes to the run's row."""
         run_id = run["id"]
-        failed = self._stuck(run_id)
+        failed = self.graphs.stuck(run_id)
         again = [t for t in failed if t["kind"] in ("fix", "triage")]
         if again and any(not r.passed for r in self.checks(run_id)):
             # These answered an old check result, and its cause may be gone. Look again instead of repeating them.
@@ -389,7 +387,12 @@ class Orchestrator:
                     actor="user",
                     recover=True,
                 )
-            self._extend(run_id, self.finish(run_id, []), "resumed: the checks run again", author="user")
+            nodes = self.graphs.finish(run_id, [])
+            # The new check answers whatever is still open, such as the check whose triage failed.
+            nodes[0].depends_on = [
+                Dependency(task=t["key"], condition=Condition.FINISHED) for t in self.graphs.stuck(run_id)
+            ]
+            self.graphs.extend(run_id, nodes, "resumed: the checks run again", author="user")
             # The round that failed does not count.
             fixes = any(t["kind"] == "fix" for t in again)
             return {"fix_round": max(0, run["fix_round"] - fixes)}
@@ -409,8 +412,19 @@ class Orchestrator:
             raise ForgeError(
                 f"task {key} is {task['status']}; only a failed or refused task can be tried again"
             )
-        if not refused and task["id"] not in {t["id"] for t in self._stuck(run_id)} and not task["optional"]:
+        if (
+            not refused
+            and task["id"] not in {t["id"] for t in self.graphs.stuck(run_id)}
+            and not task["optional"]
+        ):
             raise ForgeError(f"a later step already dealt with the failure of task {key}")
+        if task["optional"] and any(
+            t["kind"] == "check" and t["status"] in TASK_FINAL - {TaskStatus.SKIPPED}
+            for t in self.graphs.tasks(run_id)
+        ):
+            raise ForgeError(
+                f"the checks already ran without task {key}; ask for it when you review the delivery"
+            )
         with self.db.tx():
             self.state.task(
                 task["id"], TaskStatus.PENDING, reason="retried", actor="user", recover=True, failure=None
@@ -438,19 +452,13 @@ class Orchestrator:
 
     def graph(self, run_id: str, revision: int | None = None) -> TaskGraph:
         """A stored version of the graph; the newest one by default."""
-        row = self.db.one(
-            "SELECT * FROM workflow_revisions WHERE run_id = ? AND (? IS NULL OR revision = ?) ORDER BY revision DESC",
-            run_id, revision, revision,
-        )  # fmt: skip
-        if row is None:
-            raise ForgeError(f"run {run_id} has no such plan yet")
-        return TaskGraph.model_validate_json(row["graph_json"])
+        return self.graphs.get(run_id, revision)
 
     def problems(self, run_id: str) -> list[str]:
         """What would stop the newest graph from running, checked against today's agents."""
         registry = self.registry_for(self.row(run_id))
         return validate_graph(
-            self.graph(run_id), max_tasks=self.settings.max_graph_tasks,
+            self.graphs.get(run_id), max_tasks=self.settings.max_graph_tasks,
             max_depth=self.settings.max_graph_tasks,  # planned depth was checked; fix rounds add to it
             capabilities=registry.capabilities, agents=registry.agents,
         )  # fmt: skip
@@ -480,7 +488,7 @@ class Orchestrator:
                     action="Answer the planner's questions", reason="a wrong guess would waste the work",
                     choices=["answer", "reject"],
                 )  # fmt: skip
-            revision = self._save_revision(
+            revision = self.graphs.save(
                 run_id, graph, "edited by the user" if author == "user" else "planned", author
             )
             self.state.event(
@@ -495,170 +503,6 @@ class Orchestrator:
                 new_dependencies=plan.new_dependencies,
             )  # fmt: skip
 
-    def _save_revision(
-        self, run_id: str, graph: TaskGraph, reason: str, author: str, approved_by: str | None = None
-    ) -> int:
-        last = self.db.one("SELECT MAX(revision) FROM workflow_revisions WHERE run_id = ?", run_id)[0] or 0
-        self.db.insert(
-            "workflow_revisions", run_id=run_id, revision=last + 1, graph_json=graph.model_dump_json(),
-            plan_hash=graph.plan_hash, reason=reason, author=author, created_at=now(),
-            approved_at=now() if approved_by else None, approved_by=approved_by,
-        )  # fmt: skip
-        self.state.event(
-            run_id, "graph_revised", actor=author, revision=last + 1, reason=reason, hash=graph.plan_hash
-        )
-        return last + 1
-
-    def _start_graph(self, run) -> None:
-        """Make the approved version of the graph the one that runs."""
-        run_id = run["id"]
-        row = self.db.one("SELECT * FROM workflow_revisions WHERE run_id = ? ORDER BY revision DESC", run_id)
-        if row is None:  # planned by a version of FORGE that kept only the plan
-            graph = build_graph(
-                self.plan(run_id), {a.id: a.writes for a in self.registry.all_agents.values()}
-            )
-            self._save_revision(run_id, graph, "planned", "forge")
-            return self._start_graph(run)
-        self.db.update("workflow_revisions", row["id"], approved_at=now(), approved_by="user")
-        self.db.update("workflow_runs", run_id, graph_version=row["revision"], stage=Stage.DESIGN)
-        self._insert(run_id, TaskGraph.model_validate_json(row["graph_json"]).tasks, row["revision"])
-
-    def _insert(self, run_id: str, nodes: list[TaskNode], revision: int, status=TaskStatus.PENDING) -> None:
-        for n in nodes:
-            needs = [c for c in n.capabilities if c in self.registry.capabilities]
-            match = next((m for m in match_agents(self.registry, needs) if m.agent == n.agent), None)
-            self.db.insert(
-                "tasks", run_id=run_id, key=n.key, kind=n.kind, title=n.title, description=n.description,
-                agent=n.agent, acceptance=json.dumps(n.acceptance), status=status,
-                capabilities=json.dumps(n.capabilities), agent_reason=match.reason if match else "",
-                revision=revision, priority=n.priority, resource=n.resource, risk=n.risk, approval=n.approval,
-                optional=n.optional, files=json.dumps(n.files), timeout_minutes=n.timeout_minutes,
-                max_attempts=n.max_attempts,
-            )  # fmt: skip
-        ids = {t["key"]: t["id"] for t in self.tasks(run_id)}
-        for n in nodes:
-            for d in n.depends_on:
-                self.db.insert(
-                    "task_dependencies", task_id=ids[n.key], depends_on=ids[d.task], condition=d.condition
-                )
-
-    def _extend(
-        self, run_id: str, nodes: list[TaskNode], why: str, *, author="forge", keep: int | None = None
-    ) -> None:
-        """A new version of the graph: what has not started is replaced by `nodes`. Nothing is deleted.
-
-        FORGE may do this on its own only within the fix rounds the settings allow.
-        """
-        with self.db.tx():
-            for t in self.tasks(run_id):
-                if t["id"] != keep and t["status"] not in TASK_FINAL:
-                    self.state.task(t["id"], TaskStatus.SKIPPED, reason=f"replaced: {why}")
-            if len(self.tasks(run_id)) + len(nodes) > self.settings.max_graph_tasks:
-                raise Blocked(
-                    f"this run already has {len(self.tasks(run_id))} tasks and may not grow past "
-                    f"{self.settings.max_graph_tasks} (max_graph_tasks in the settings)", "too_many_tasks"
-                )  # fmt: skip
-            graph = TaskGraph(tasks=[*self._stored(run_id), *nodes])
-            revision = self._save_revision(
-                run_id, graph, why, author, approved_by="user" if author == "user" else "policy"
-            )
-            self._insert(run_id, nodes, revision)
-            self.db.update("workflow_runs", run_id, graph_version=revision)
-
-    def _stored(self, run_id: str) -> list[TaskNode]:
-        """The tasks of a run as nodes again."""
-        states, writes = self._states(run_id), self._roles()
-        return [
-            TaskNode(
-                key=t["key"], kind=t["kind"], title=t["title"], description=t["description"], agent=t["agent"],
-                capabilities=json.loads(t["capabilities"]), depends_on=states[t["key"]].depends_on,
-                acceptance=json.loads(t["acceptance"]), files=json.loads(t["files"]), risk=t["risk"],
-                writes=writes.get(t["agent"]) if t["kind"] in WORK else None, approval=t["approval"],
-                optional=bool(t["optional"]), priority=t["priority"], resource=t["resource"],
-                timeout_minutes=t["timeout_minutes"], max_attempts=t["max_attempts"],
-            )
-            for t in self.tasks(run_id)
-        ]  # fmt: skip
-
-    def _roles(self) -> dict[str, str | None]:
-        return {a.id: a.writes for a in self.registry.all_agents.values()}
-
-    def _states(self, run_id: str) -> dict[str, TaskState]:
-        needs: dict[int, list[Dependency]] = {}
-        for d in self.db.all(
-            """SELECT d.*, p.key FROM task_dependencies d JOIN tasks p ON p.id = d.depends_on
-               WHERE p.run_id = ? ORDER BY p.id""",
-            run_id,
-        ):
-            needs.setdefault(d["task_id"], []).append(Dependency(task=d["key"], condition=d["condition"]))
-        return {
-            t["key"]: TaskState(
-                t["key"], TaskStatus(t["status"]), needs.get(t["id"], []), held=t["failure"] == REFUSED
-            )
-            for t in self.tasks(run_id)
-        }
-
-    def _stuck(self, run_id: str) -> list:
-        """Failed tasks that nothing has dealt with: the work needs them, and no later task answers them."""
-        states = self._states(run_id)
-        answered = {
-            d.task for s in states.values() for d in s.depends_on
-            if d.condition == Condition.FINISHED and s.status != TaskStatus.SKIPPED
-        }  # fmt: skip
-        return [
-            t for t in self.tasks(run_id)
-            if t["status"] == TaskStatus.FAILED and not t["optional"] and t["key"] not in answered
-        ]  # fmt: skip
-
-    def next_number(self, run_id: str, kind: str) -> int:
-        """The next free number for a task FORGE adds. A planned task may already be called fix-1."""
-        taken = {t["key"] for t in self.tasks(run_id)}
-        n = 1
-        while {f"{kind}-{n}", step_key(kind, n)} & taken:
-            n += 1
-        return n
-
-    def finish(self, run_id: str, after: list[TaskNode]) -> list[TaskNode]:
-        """Fresh check, review and report tasks behind `after`."""
-        number = max(self.next_number(run_id, k) for k in ("check", "review", "report"))
-        return finish_steps([Dependency(task=n.key) for n in after], number)
-
-    def _adopt(self, run) -> None:
-        """Give a run from before milestone 4 the graph it never had, at the point it had reached."""
-        run_id = run["id"]
-        if run["graph_version"] or run["stage"] == Stage.PLAN or not run["plan"]:
-            return
-        order = [
-            Stage.DESIGN,
-            Stage.BUILD,
-            Stage.CHECK,
-            Stage.REVIEW,
-            Stage.REPORT,
-            Stage.DELIVERY,
-            Stage.REVISE,
-        ]
-        reached = order.index(run["stage"])
-        old = self.tasks(run_id)
-        nodes = build_graph(self.plan(run_id), self._roles()).tasks
-        design = nodes[0]
-        ends = finish_steps([Dependency(task=t["key"]) for t in old if t["status"] != TaskStatus.SKIPPED], 1)
-        graph = TaskGraph(tasks=[design, *self._stored(run_id), *ends])
-        revision = self._save_revision(
-            run_id, graph, "taken over from an earlier version of FORGE", "forge", "user"
-        )
-        for node, stage in zip(
-            [design, *ends], [Stage.DESIGN, Stage.CHECK, Stage.REVIEW, Stage.REPORT], strict=True
-        ):
-            past = order.index(stage) < reached
-            self._insert(run_id, [node], revision, TaskStatus.SUCCEEDED if past else TaskStatus.PENDING)
-        if run["stage"] == Stage.DESIGN:
-            ids = {t["key"]: t["id"] for t in self.tasks(run_id)}
-            for t in old:
-                self.db.insert("task_dependencies", task_id=t["id"], depends_on=ids[design.key])
-        self.db.update("workflow_runs", run_id, graph_version=revision)
-        if run["stage"] == Stage.REVISE:
-            self._extend(run_id, [follow_up("revise", 1)], "the user rejected the delivery", author="user")
-
     # ---- main loop ---------------------------------------------------------------------------
 
     async def drive(self, run_id: str) -> str:
@@ -668,7 +512,7 @@ class Orchestrator:
         try:
             self._recover(self.row(run_id))
             with self.db.tx():
-                self._adopt(self.row(run_id))
+                self.graphs.adopt(self.row(run_id))
             while (run := self.row(run_id))["status"] == Status.RUNNING:
                 self.stop_if_cancelled(run_id)
                 await (self._advance(run_id) if run["graph_version"] else self._plan(run))
@@ -717,7 +561,7 @@ class Orchestrator:
         Only called when no other process works on the run. A live lease of another process is an error.
         """
         run_id, ws = run["id"], self.workspace(run)
-        left = [t for t in self.tasks(run_id) if t["status"] in TASK_LIVE]
+        left = [t for t in self.graphs.tasks(run_id) if t["status"] in TASK_LIVE]
         for t in left:
             if t["status"] in TASK_LEASED:
                 self.state.recover_lease(t["id"])
@@ -802,7 +646,7 @@ class Orchestrator:
     def _ready(self, run_id: str) -> list[Candidate]:
         """Work out which tasks can start now, and ask the user about those that need an approval."""
         self._refresh(run_id)
-        states, roles = self._states(run_id), self._roles()
+        states, roles = self.graphs.states(run_id), self.graphs.roles()
         lengths = path_lengths(list(states.values()))
         return [
             Candidate(
@@ -811,13 +655,13 @@ class Orchestrator:
                 exclusive=t["kind"] not in WORK, path_length=lengths[t["key"]], priority=t["priority"],
                 passed_over=t["passed_over"],
             )
-            for t in self.tasks(run_id) if t["status"] == TaskStatus.READY
+            for t in self.graphs.tasks(run_id) if t["status"] == TaskStatus.READY
         ]  # fmt: skip
 
     def _refresh(self, run_id: str) -> None:
         with self.db.tx():
-            found = resolve(list(self._states(run_id).values()))
-            for t in self.tasks(run_id):
+            found = resolve(list(self.graphs.states(run_id).values()))
+            for t in self.graphs.tasks(run_id):
                 if (new := found.get(t["key"])) is None:
                     continue
                 old, to = t["status"], new.status
@@ -890,12 +734,12 @@ class Orchestrator:
             result=result.model_dump_json(),
         )  # fmt: skip
         if done.then:
-            self._extend(run_id, done.then, done.why, keep=task["id"])
+            self.graphs.extend(run_id, done.then, done.why, keep=task["id"])
 
     def _settle(self, run_id: str) -> None:
         """Nothing is running and nothing can start. Say what the run waits for."""
-        run, rows = self.row(run_id), self.tasks(run_id)
-        if failed := self._stuck(run_id):
+        run, rows = self.row(run_id), self.graphs.tasks(run_id)
+        if failed := self.graphs.stuck(run_id):
             return self._block(run_id, "; ".join(f"{_name(t)} failed: {t['summary']}" for t in failed))
         if asked := [t for t in rows if t["status"] == TaskStatus.WAITING_APPROVAL]:
             why = "; ".join(f"task {t['key']} needs your approval: {t['approval']}" for t in asked)

@@ -53,7 +53,8 @@ class Env:
         self.write_config({"name": "c", "command": [sys.executable, "-c", CHECK]})
         (self.repo / "README.md").write_text("hi\n")
         self.commit()
-        self.settings = Settings(min_free_mb=0, memory_poll_seconds=0.05)
+        # The load of the PC that runs the tests must not decide their outcome.
+        self.settings = Settings(min_free_mb=0, memory_poll_seconds=0.05, max_cpu_percent=0)
         self.said = []
         self.db = DB(self.home / "forge.db")
         self.gate = None
