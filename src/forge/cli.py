@@ -16,13 +16,16 @@ from rich.table import Table
 
 from . import view
 from .adapters import all_adapters
+from .cli_registry import agent_app, registry_app, skill_app
+from .compose import explain
 from .config import Check, ProjectConfig, home, load_project, load_settings
 from .db import DB
 from .doctor import engine_status
 from .engine import ForgeError, Orchestrator, drive
+from .lint import check_project
 from .models import Status
-from .projects import register
-from .registry import load_agents, load_skills
+from .projects import check, project_stack, register
+from .registry import Registry, RegistryError, load_agents
 from .router import Router
 from .telemetry import RunRepository
 from .workspace import GitError, git
@@ -33,6 +36,13 @@ if sys.stdout is None:  # started from the desktop shortcut, without a console
 app = typer.Typer(
     no_args_is_help=True, add_completion=False, help="Run AI coding agents through a controlled workflow."
 )
+project_app = typer.Typer(no_args_is_help=True, help="Look after registered projects.")
+context_app = typer.Typer(no_args_is_help=True, help="See what an agent would be sent.")
+app.add_typer(agent_app, name="agent")
+app.add_typer(skill_app, name="skill")
+app.add_typer(registry_app, name="registry")
+app.add_typer(project_app, name="project")
+app.add_typer(context_app, name="context")
 out = Console(highlight=False)
 for stream in (sys.stdout, sys.stderr):
     if hasattr(stream, "reconfigure"):
@@ -82,6 +92,8 @@ def init(path: Path = typer.Argument(Path("."), help="A git repository")):
         return
     cfg = load_project(repo)
     db, _ = _open()
+    for problem in check(repo, cfg):
+        _say(f"{problem.level}: {problem}")
     register(db, repo, cfg)
     _say(f"Registered {cfg.name} with checks: {', '.join(c.name for c in cfg.checks)}")
 
@@ -172,15 +184,76 @@ def agents():
     """List the agents."""
     table = Table("Agent", "Department", "Engines", "May write", "Skills")
     for a in load_agents().values():
-        table.add_row(a.id, a.department, " > ".join(a.engines), a.writes or "nothing", ", ".join(a.skills))
+        used = ", ".join([*a.required_skills, *a.skills])
+        table.add_row(a.id, a.department, " > ".join(a.engines), a.writes or "nothing", used)
     out.print(table)
 
 
 @app.command()
 def skills():
     """List the skills."""
-    for s in load_skills().values():
-        _say(f"{s.name}: {s.description}")
+    for s in Registry.load(load_settings()).skills.values():
+        _say(f"{s.id}: {s.description}")
+
+
+@project_app.command("validate")
+def project_validate(name: str = typer.Argument(".", help="A registered project's name, or a folder")):
+    """Check a project's forge.yaml and its own skills."""
+    db = DB(home() / "forge.db")
+    row = db.one("SELECT * FROM projects WHERE name = ?", name)
+    repo = Path(row["path"]) if row else _repo(Path(name))
+    cfg = load_project(repo)
+    found = Registry.load(load_settings(), project=repo, strict=False)
+    problems = [*found.problems, *check_project(repo, cfg, found)]
+    for p in problems:
+        _say(f"{p.level}: {p}")
+    errors = sum(p.level == "error" for p in problems)
+    _say(f"{cfg.name}: {errors} errors, {len(problems) - errors} warnings")
+    _say(f"stack: {', '.join(project_stack(cfg, repo)) or 'not recognised'}")
+    raise typer.Exit(1 if errors else 0)
+
+
+def _task(db: DB, ref: str):
+    """A task by its number, or as RUN/KEY."""
+    run_id, _, key = ref.partition("/")
+    if key:
+        found = db.one("SELECT * FROM tasks WHERE run_id = ? AND key = ?", run_id, key)
+    else:
+        found = db.one("SELECT * FROM tasks WHERE id = ?", ref)
+    if found is None:
+        raise ForgeError(
+            f"no task {ref!r}. Use RUN/KEY as shown by `forge status RUN`, such as 261229-1a2b/api"
+        )
+    return found
+
+
+def _preview(ref: str, agent: str | None):
+    db, orc = _open()
+    return orc.preview(_task(db, ref), agent)
+
+
+@context_app.command("preview")
+def context_preview(
+    task: str = typer.Option(..., help="RUN/KEY, such as 261229-1a2b/api"),
+    agent: str = typer.Option(None, help="Another agent than the one that has the task"),
+    prompt: bool = typer.Option(False, "--prompt", help="Also print the whole prompt"),
+):
+    """Show exactly what an agent would be sent for a task, and why. No model is called."""
+    composed = _preview(task, agent)
+    _say(explain(composed))
+    if prompt:
+        _say(f"\n{composed.prompt}")
+
+
+@skill_app.command("explain-selection")
+def explain_selection(
+    task: str = typer.Option(..., help="RUN/KEY, such as 261229-1a2b/api"),
+    agent: str = typer.Option(None, help="Another agent than the one that has the task"),
+):
+    """Say why each skill is sent or left out for a task."""
+    for e in _preview(task, agent).entries:
+        if e.item_type == "skill":
+            _say(f"{'sent    ' if e.included else 'left out'}  {e.item_id} {e.version}: {e.reason}")
 
 
 _CAPABILITIES = {
@@ -340,8 +413,16 @@ def bench(
     only: list[str] = typer.Option(None, help="Case ids, repeated or separated by commas"),
     engine: str = typer.Option(None, help="Run every case on this engine"),
     yes: bool = typer.Option(False, "--yes", help="Do not ask for confirmation"),
+    selection: bool = typer.Option(
+        False, "--selection", help="Only measure skill selection; no engine is used"
+    ),
 ):
     """Measure the engines on FORGE's benchmark tasks. Uses your own quota."""
+    if selection:
+        from .bench_select import main_report
+
+        _say(main_report(load_settings()))
+        return
     from .bench import run_bench
 
     _say("Warning: this calls the real engines and uses your own plan quota.")
@@ -427,7 +508,7 @@ def work(run_id: str):
 def main() -> None:
     try:
         app()
-    except (ForgeError, GitError, ValidationError, FileNotFoundError) as e:
+    except (ForgeError, GitError, RegistryError, ValidationError, FileNotFoundError) as e:
         _say(f"error: {e}")
         sys.exit(1)
 

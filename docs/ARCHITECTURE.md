@@ -25,7 +25,11 @@ plan -> [approve] -> design -> build -> check -> review -> report -> [approve]
 | `process.py` | Run a child process with timeout, cancel, watchdog, full-tree kill and a trimmed environment |
 | `workspace.py` | Worktrees, path rules, commits, merges |
 | `checks.py` | Run the project's setup and check commands |
-| `registry.py`, `prompts.py` | Agents, skills and what each agent is told |
+| `definitions.py`, `registry.py` | What agents, skills and capabilities are; load them from files |
+| `lint.py` | Refuse definitions and project profiles that are wrong, unsafe or contradict each other |
+| `select.py` | Match an agent to the work and choose its skills, with a reason for each |
+| `compose.py`, `prompts.py` | Put role, rules, skills, project profile and task into one prompt |
+| `registry_store.py` | Index the definitions in SQLite; record what every prompt was made of |
 
 ## Rules the code keeps
 
@@ -63,6 +67,43 @@ files that clearly matter. Larger files are pointed to. `.env` files, keys and c
 and obvious credentials inside other files are masked. This is a safety net, not a guarantee. The manifest of what was
 sent (without contents) is saved with the run as `context-*.json`.
 
+## Agents and skills
+
+Files in git are the definitions; SQLite holds an index that is rebuilt from them.
+
+| File | Holds |
+|---|---|
+| `agents/<id>.yaml` | Role, capabilities, what it may write, its skills, limits, routing profile |
+| `skills/<scope>/<name>/SKILL.md` | Metadata and short instructions. The scope is `global` or a department |
+| `<project>/.forge/skills/<name>/SKILL.md` | The project's own skills, with ids such as `project.<name>` |
+| `config/capabilities.yaml` | The ids that work can need and agents can offer |
+
+**Choosing an agent.** The stage or the plan's task says which capabilities it needs. FORGE takes the agents that are on,
+offer all of them (directly or through a declared compatible one), write the right kind of file, fit the project and have
+an engine ready. If the planner names an agent that does not offer what the task needs, FORGE picks one that does.
+
+**Choosing skills.** Only metadata is looked at, and no model is asked. In this order:
+
+1. *Required:* what the agent always needs, policy skills for everyone who writes code, skills the project lists, and
+   skills named in the task. They are never dropped; if they do not fit the budget, the work stops with an explanation.
+2. *Default:* the agent's other skills, if they cover this work and the project's stack.
+3. *Optional:* other skills that declare a capability the work needs.
+
+Dependencies come along. Everything left out is recorded with the reason, such as "for python projects; this one is java".
+
+**Overriding.** A project or department skill says `overrides: <id>`. `mode: refine` adds to it and `mode: replace` stands
+in for it. A skill with `policy: true` can only be added to. Skills can name their decisions under `rules:`; when two
+chosen skills give a rule different values, the work stops until `resolutions:` in `forge.yaml` says which one to follow.
+
+**Permissions** are checked in code: before an engine starts (`authorize` in `execution.py`) and on the real diff
+afterwards (gate G3). An agent file can only narrow what FORGE allows. A skill is text, so it can grant nothing.
+Scripts in a skill are never run. To use one, register it as a check in `forge.yaml`.
+
+**The record.** `run_context_items` keeps, for each prompt, the agent, every skill sent or left out, references and files,
+with version, hash, reason and size. Each attempt points to its record. Later edits do not change it. `registry_events`
+keeps what was added, changed, removed or turned off. Definitions are read again before each piece of work, so an edit
+counts from the next prompt.
+
 ## After a crash
 
 `forge resume` stops any agent left running, merges work that was already committed, saves the interrupted
@@ -81,6 +122,13 @@ again with the commands registered now. The cause may be gone, and repeating the
 | OpenCode SDK or server | `opencode run` with its JSON event stream | It gives start, output, end and cancel without a server that stays in memory |
 | Engine names `claude-code`, `gemini-cli` | `claude`, `antigravity` | Same roles; existing settings and history keep working |
 | 12 agents | 8 agents | QA management and test execution are code, not models |
+| `config/agents/`, `skills/qa/`, `forge.project.yaml` (milestone 3) | `agents/`, `skills/quality/`, `forge.yaml` | They existed already; a second set would have to be kept in step |
+| `policies/default.yaml` | Limits in code, narrowed by agent files | A file that could loosen them would be a way around them |
+| `shell: [approved_build_commands]` | `shell: true` is an error | No agent has a shell; FORGE runs the checks |
+| `max_parallel_runs` per agent | One setting, `max_coding_agents` | Memory is the limit on this PC, whichever agent runs |
+| Task first in the prompt, then role and skills | Role, rules and skills first | Prompts of one agent then start the same, which engines cache |
+| Send repeated instructions by id or hash | Sent as text; ids and hashes are recorded | Each engine call is a new session, so it cannot look up an earlier one |
+| Skill summaries sent before full text | Skills left out are not mentioned to the agent | It could not open them, so a summary would only cost tokens |
 
 ## Adding an engine
 

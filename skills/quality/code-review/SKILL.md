@@ -1,6 +1,10 @@
 ---
-name: code-review
+id: quality.code-review
+name: Code review
+version: 1.1.0
 description: Review a change for correctness, security and test quality.
+tags: [review, security]
+capabilities: [review.change, security.review]
 ---
 - Trace each requirement to the code that meets it and to the test that proves it.
 - Correctness: edge cases, error paths, races between check and update, resource cleanup.

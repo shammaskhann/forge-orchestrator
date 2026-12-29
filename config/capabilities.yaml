@@ -1,0 +1,19 @@
+# What work can need and agents can offer. Matching uses these ids only, never the names of roles.
+# `compatible` lists other capabilities that also meet a need for this one.
+capabilities:
+  - {id: requirements.analysis, description: Turn a request into requirements and acceptance criteria}
+  - {id: planning.delivery, description: Split work into tasks and decide what changes after feedback}
+  - {id: architecture.design, description: Design a change and its exact interfaces}
+  - {id: backend.api, description: "HTTP endpoints, command-line tools and library interfaces"}
+  - {id: backend.integration, description: "Business logic, background work and calls to other services", compatible: [backend.api]}
+  - {id: frontend.ui, description: "Screens, components and styling"}
+  - {id: frontend.integration, description: Connect screens to an API, compatible: [frontend.ui]}
+  - {id: database.schema, description: "Tables, constraints, indexes and migrations"}
+  - {id: database.query, description: Queries and data access code, compatible: [database.schema]}
+  - {id: qa.test_design, description: Write automated tests from requirements}
+  - {id: qa.test_execution, description: Run tests. FORGE does this itself; no agent offers it}
+  - {id: qa.failure_analysis, description: Find the cause of a failure}
+  - {id: review.change, description: Judge a finished change against its requirements}
+  - {id: security.review, description: Look for security flaws in a change}
+  - {id: docs.authoring, description: "READMEs, guides and references"}
+  - {id: devops.pipeline, description: Build and release pipelines. No agent offers it; CI files are protected}

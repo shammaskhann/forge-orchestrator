@@ -1,12 +1,15 @@
 """Open any folder as a project: look at it, suggest checks, and register it."""
 
 import json
+import re
 from pathlib import Path
 
 import yaml
 
 from .config import Check, Paths, ProjectConfig, load_project
+from .contract import sha256
 from .db import DB, now
+from .definitions import Problem, RegistryError
 from .workspace import GitError, git
 
 IGNORE = """\
@@ -116,13 +119,115 @@ def inspect(folder: str) -> dict:
     }  # fmt: skip
 
 
+# ---- what the project is made of
+
+_SKIPPED = {"node_modules", ".venv", "build", "dist", "target"}
+_MAX_MANIFEST = 200_000
+# A dependency at the start of a line or of a quoted requirement, not a word in a description.
+_PYTHON_WEB = re.compile(r"""(?:^|["'])\s*(fastapi|flask|django)(?=\s*(?:[\[<>=~!;,@"'#]|$))""", re.I | re.M)
+_PYTHON_FILES = ("pyproject.toml", "setup.py", "setup.cfg", "pipfile")
+_OTHER_FILES = ("package.json", "pom.xml", "build.gradle", "build.gradle.kts", "pubspec.yaml")
+_BY_NAME = {
+    "tsconfig.json": "typescript", "cargo.toml": "rust", "go.mod": "go", "docker-compose.yml": "docker",
+    "docker-compose.yaml": "docker", "compose.yml": "docker", "compose.yaml": "docker",
+}  # fmt: skip
+_NPM = {
+    "typescript": "typescript", "react": "react", "next": "nextjs", "vue": "vue",
+    "@angular/core": "angular", "express": "express",
+}  # fmt: skip
+
+
+def _manifest_tags(path: Path) -> set[str]:
+    """What one file says about the stack. Nothing is run; a file that cannot be read says nothing."""
+    name = path.name.lower()
+    if name in _BY_NAME:
+        return {_BY_NAME[name]}
+    if name.startswith("dockerfile"):
+        return {"docker"}
+    if name.endswith(".sql"):
+        return {"sql"}
+    python = name in _PYTHON_FILES or (name.startswith("requirements") and name.endswith(".txt"))
+    tags = {"python"} if python or name.endswith(".py") else set()
+    if not (python or name in _OTHER_FILES):
+        return tags
+    try:
+        if path.stat().st_size >= _MAX_MANIFEST:
+            return tags
+        text = path.read_text("utf-8-sig")
+        if name == "package.json":
+            data = json.loads(text)
+            used = {**(data.get("dependencies") or {}), **(data.get("devDependencies") or {})}
+            return {"node"} | {tag for dep, tag in _NPM.items() if dep in used}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return tags
+    if python:
+        return tags | {m.lower() for m in _PYTHON_WEB.findall(text)}
+    if name == "pubspec.yaml":
+        return {"dart"} | ({"flutter"} if re.search(r"sdk:\s*flutter", text) else set())
+    tags = {"java", "maven" if name == "pom.xml" else "gradle"}
+    if "spring-boot" in text or "org.springframework.boot" in text:
+        tags.add("spring-boot")
+    if re.search(r"org\.jetbrains\.kotlin|kotlin\(|kotlin-(?:android|stdlib|maven)", text):
+        tags.add("kotlin")
+    return tags
+
+
+def _entries(folder: Path) -> list[Path]:
+    try:
+        return sorted(folder.iterdir())
+    except OSError:
+        return []
+
+
+def detect_stack(repo: Path) -> list[str]:
+    """Stack names found in the files at the top of the project and one folder down."""
+    top = _entries(repo)
+    folders = [p for p in top if p.is_dir() and not p.name.startswith(".") and p.name not in _SKIPPED]
+    files = [p for p in [*top, *(f for d in folders for f in _entries(d))] if p.is_file()]
+    return sorted(set().union(*map(_manifest_tags, files)))
+
+
+def project_stack(cfg: ProjectConfig, repo: Path) -> list[str]:
+    """What forge.yaml says, else what the files show."""
+    return sorted({s.lower() for s in cfg.stack}) or detect_stack(repo)
+
+
+def _as_yaml(cfg: ProjectConfig) -> str:
+    """forge.yaml without the optional settings nobody has set."""
+    data = cfg.model_dump()
+    for field in ("stack", "architecture", "conventions", "skills", "resolutions"):
+        if not data[field]:
+            del data[field]
+    if not data["paths"]["protected"]:
+        del data["paths"]["protected"]
+    return yaml.safe_dump(data, sort_keys=False)
+
+
+def check(repo: Path, cfg: ProjectConfig) -> list[Problem]:
+    """Problems in the profile and the project's own skills. Errors are raised, warnings returned."""
+    from .lint import check_project
+    from .registry import Registry
+
+    found = Registry.load(project=repo, strict=False)
+    problems = [*found.problems, *check_project(repo, cfg, found)]
+    if errors := [p for p in problems if p.level == "error"]:
+        raise RegistryError(errors)
+    return problems
+
+
 def register(db: DB, repo: Path, cfg: ProjectConfig) -> int:
+    check(repo, cfg)
     db.run(
         """INSERT INTO projects (name, path, config, created_at) VALUES (?, ?, ?, ?)
            ON CONFLICT(path) DO UPDATE SET name = excluded.name, config = excluded.config""",
         cfg.name, str(repo), cfg.model_dump_json(), now(),
     )  # fmt: skip
-    return db.one("SELECT id FROM projects WHERE path = ?", str(repo))["id"]
+    project = db.one("SELECT id FROM projects WHERE path = ?", str(repo))["id"]
+    from .registry_store import RegistryStore
+
+    digest = sha256(cfg.model_dump_json())
+    RegistryStore(db).record_project(project, str(repo / "forge.yaml"), project_stack(cfg, repo), digest)
+    return project
 
 
 def save(db: DB, folder: str, name: str, setup: list[dict], checks: list[dict], create_git: bool) -> int:
@@ -140,12 +245,13 @@ def save(db: DB, folder: str, name: str, setup: list[dict], checks: list[dict], 
         ours = ["-A"]
     known = load_project(repo) if (repo / "forge.yaml").exists() else None
     branch = known.base_branch if known else git(repo, "branch", "--show-current").strip() or "main"
-    paths = known.paths if known else suggest_paths(repo)
-    cfg = ProjectConfig(
-        name=name.strip() or repo.name, base_branch=branch, setup=setup, checks=checks, paths=paths
-    )
+    edited = {"name": name.strip() or repo.name, "base_branch": branch, "setup": setup, "checks": checks}
+    # What the form does not show is kept from the known forge.yaml.
+    kept = known.model_dump() if known else {"paths": suggest_paths(repo)}
+    cfg = ProjectConfig.model_validate(kept | edited)
+    check(repo, cfg)
     if cfg != known:
-        (repo / "forge.yaml").write_text(yaml.safe_dump(cfg.model_dump(), sort_keys=False), "utf-8")
+        (repo / "forge.yaml").write_text(_as_yaml(cfg), "utf-8")
     git(repo, "add", *ours)
     only = [] if ours == ["-A"] else ["--", "forge.yaml"]
     if git(repo, "status", "--porcelain", *only).strip():

@@ -9,7 +9,7 @@ from forge import bench
 from forge.adapters.fake import Fake
 from forge.config import Settings
 from forge.context import ContextPackager, repo_map
-from forge.registry import load_agents, load_skills
+from forge.registry import Registry, load_agents
 
 TASKS = {t.id: t for t in bench.load_tasks()}
 
@@ -261,12 +261,14 @@ def test_hidden_material_stays_out_of_prompt_and_worktree(tmp_path):
         p.relative_to(fixture).as_posix() for p in fixture.rglob("*") if p.is_file() and p.suffix != ".pyc"
     }
     visible = "".join((cwd / p).read_text("utf-8") for p in present)
-    agents, skills = load_agents(Settings()), load_skills()
+    registry = Registry.load(Settings())
     for task in TASKS.values():
         pack = ContextPackager(cwd, 8000, bench.PATHS).pack(
             task_summary=task.title, acceptance=task.acceptance, hints=[], text=task.objective
         )
-        prompt = bench.build_prompt(agents[task.agent], skills, task, pack, repo_map(cwd))
+        prompt = bench.build_prompt(
+            registry, registry.agent(task.agent), task, pack, repo_map(cwd), ["python"], 2000
+        ).prompt
         assert "hidden_check" not in prompt and "test_c" not in prompt and "tasks.yaml" not in prompt
         if task.hidden:
             lines = (bench.BENCH_DIR / "hidden" / task.hidden).read_text("utf-8").splitlines()

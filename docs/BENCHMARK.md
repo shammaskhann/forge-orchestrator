@@ -93,3 +93,36 @@ The written tests caught all 10 planted mistakes (4 of 4 and 6 of 6).
 | --- | --- | --- | --- | --- |
 | claude | 74,750 | 10,618 | 182,822 | 0 |
 | opencode | 21,483 | 4,999 | 66,560 | 0 |
+
+## Skill selection
+
+An offline check of which agent is matched and which skills are sent. No engine or model is called, so it
+costs nothing. The 18 cases in `benchmark/selection.yaml` say what a careful engineer would want: the agent,
+the skills that must be sent and the others that would be useful. Run it with `forge bench --selection`.
+
+Precision is the share of sent skills that are useful; recall is the share of required skills that were sent.
+Tokens are estimates, summed over the cases, against sending every skill every time. Times are from one PC.
+
+| Measure | Result |
+| --- | --- |
+| Cases | 18 |
+| Agent match accuracy | 100% |
+| Skill precision (relevant / selected) | 97% |
+| Required skill recall | 100% |
+| Skill tokens (est.), against every skill | 4,596 of 18,846 (76% less) |
+| Prompt tokens (est.), against every skill | 7,491 of 21,741 (66% less) |
+| Match, select and compose per case | 0.7 ms median, 1.0 ms worst |
+| Registry.load | 26 ms |
+| Repeatable | yes |
+| Broken definitions reported | 12 of 12 |
+
+Where it differs from the judgement in the cases:
+
+- A new Spring Boot project with no files yet is also sent `python-backend`: the stack is not known, so the
+  backend developer's default skill is kept although the task names Java.
+- A design task that includes tables gets `api-design` only. `database-design` would help, but the architect
+  does not list it and the work does not need a database capability. The cases count it as useful, not required.
+
+The cases are few and written by hand, so read the figures as a regression check, not as a general accuracy.
+
+The 12 engine tasks above were not run again after skill selection was added, so their results are from before it.

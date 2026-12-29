@@ -25,16 +25,21 @@ from pydantic import BaseModel, ConfigDict, create_model, model_validator
 
 from . import prompts
 from .adapters import Adapter, all_adapters
+from .compose import compose
 from .config import ROOT, Paths, Settings, Strict, home
 from .context import ContextPackager, references, repo_map
-from .contract import ContextPack, SkillReference, sha256
+from .contract import ContextPack, SkillReference
 from .db import DB, now
+from .definitions import Agent, Composed, Work
 from .envelope import Envelope, render
 from .execution import Assignment, Blocked, ExecutionService, ForgeError
 from .process import clean_env, run_process
-from .registry import Agent, Skill, load_agents, load_skills
+from .projects import detect_stack
+from .registry import Registry
+from .registry_store import RegistryStore
 from .router import Router
 from .scheduler import ResourceGuard
+from .select import select_skills
 from .workspace import Workspace, git, head
 
 BENCH_DIR = ROOT / "benchmark"
@@ -133,7 +138,9 @@ def answer_schema(task: Task) -> type[BaseModel] | None:
 # ---- the prompt
 
 
-def build_prompt(agent: Agent, skills: dict[str, Skill], task: Task, pack: ContextPack, files: str) -> str:
+def build_prompt(
+    registry: Registry, agent: Agent, task: Task, pack: ContextPack, files: str, stack: list[str], budget: int
+) -> Composed:
     scope, allowed, output = {
         "code": (f"Do not change tests ({', '.join(PATHS.tests)}).", [], ""),
         "tests": ("Change only test files.", PATHS.tests, ""),
@@ -152,7 +159,17 @@ def build_prompt(agent: Agent, skills: dict[str, Skill], task: Task, pack: Conte
         extra=f"## Files in the repository\n{files}",
         output=output or "Make the change in the files now. Then finish with a short report of what changed.",
     )
-    return prompts.role(agent, skills) + render(envelope)
+    needs = [*agent.capabilities, *(["qa.failure_analysis"] if task.category == "debugging" else [])]
+    text = "\n".join([task.title, task.objective, *task.acceptance])
+    work = Work(
+        kind=task.category,
+        capabilities=needs,
+        text=text,
+        files=[i.path for i in pack.relevant_files],
+        stack=stack,
+    )
+    chosen = select_skills(registry, agent, work, budget=budget)
+    return compose(registry, agent, chosen, render(envelope), rules=prompts.RULES, pack=pack)
 
 
 def repair_text(prompt: str, task: Task, failed: list[int], previous: str) -> str:
@@ -552,7 +569,9 @@ class _Bench:
         self.settings, self.engine, self.say, self.report = settings, engine, say, report
         self.db = DB(report.folder / "bench.db")
         self.run_id = f"bench-{report.stamp}"  # also the folder of the logs under home()/runs
-        self.agents, self.skills = load_agents(settings), load_skills()
+        self.registry, self.store = Registry.load(settings), RegistryStore(self.db)
+        self.agents = self.registry.agents
+        self.store.sync(self.registry)
         router = Router(self.db, adapters, settings.quota_cooldown_minutes)
         self.adapters = adapters
         self.service = ExecutionService(self.db, settings, router, ResourceGuard(settings))
@@ -614,12 +633,23 @@ class _Bench:
             task_summary=task.title, acceptance=task.acceptance, hints=[], text=task.objective
         )
         schema = answer_schema(task)
-        prompt = build_prompt(agent, self.skills, task, pack, repo_map(cwd))
+        composed = build_prompt(
+            self.registry,
+            agent,
+            task,
+            pack,
+            repo_map(cwd),
+            detect_stack(cwd),
+            self.settings.skill_budget_tokens,
+        )
+        prompt = composed.prompt
+        context_id = self.store.record_context(composed, run_id=self.run_id, stage="bench", task_id=task.id)
+        skills = [e for e in composed.entries if e.item_type == "skill" and e.included]
         work = Assignment(
             workflow_run_id=self.run_id, project_id="bench", stage="bench", task_id=task.id, agent=agent,
             prompt=prompt, workspace=workspace, cwd=cwd, paths=PATHS, schema=schema,
-            context_refs=references(pack), context_tokens=pack.estimated_tokens,
-            skill_refs=[SkillReference(name=n, content_hash=sha256(self.skills[n].body)) for n in agent.skills],
+            context_refs=references(pack), context_tokens=pack.estimated_tokens, composed=composed, context_id=context_id,
+            skill_refs=[SkillReference(name=s.item_id, version=s.version, content_hash=s.content_hash) for s in skills],
         )  # fmt: skip
         data = await self._execute(work)
         verdict = await check(task, cwd, data, self.report.folder / "checks" / task.id / "first")
@@ -628,6 +658,7 @@ class _Bench:
             result.repaired, result.detail = True, verdict.note
             work.stage = "repair"
             previous = json.dumps(data, ensure_ascii=False) if data is not None else ""
+            work.composed = None  # the repair prompt is not the recorded one
             work.prompt = repair_text(prompt, task, verdict.failed, previous)
             data = await self._execute(work)
             verdict = await check(task, cwd, data, self.report.folder / "checks" / task.id / "repair")

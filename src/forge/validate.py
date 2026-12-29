@@ -84,14 +84,14 @@ def check_format(
 
 
 def check_scope(
-    changed: list[ChangedFile], writes: str | None, paths: Paths, allow_manifests: bool
+    changed: list[ChangedFile], writes: str | None, paths: Paths, allow_manifests: bool, write_paths=()
 ) -> GateResult:
     """G3. A role that may not write must have changed nothing."""
     files = [f.path for f in changed]
     if writes is None:
         bad = [f"{f} (this role may not change files)" for f in files]
     else:
-        bad = violations(files, writes, paths, allow_manifests)
+        bad = violations(files, writes, paths, allow_manifests, write_paths)
     if bad:
         return _failed(
             Gate.SCOPE, ErrorCategory.SCOPE, "You changed files outside your role: " + ", ".join(bad)
@@ -188,12 +188,13 @@ def run_gates(
     allow_manifests: bool,
     root: Path,
     requires_changes: bool,
+    write_paths: list[str] = (),
 ) -> list[GateResult]:
     """G1 to G4 on `result.changed_files`, stopping at the first failure. G5 and G6 come later."""
     steps: list[Callable[[], GateResult]] = [
         lambda: check_process(result),
         lambda: check_format(result, schema)[0],
-        lambda: check_scope(result.changed_files, writes, paths, allow_manifests),
+        lambda: check_scope(result.changed_files, writes, paths, allow_manifests, write_paths),
         lambda: check_evidence(result.changed_files, root, requires_changes),
     ]
     gates = []

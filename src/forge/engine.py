@@ -20,22 +20,50 @@ from . import prompts, report
 from .adapters import Adapter, all_adapters
 from .adapters.antigravity import write_context
 from .checks import CheckResult, run_checks
+from .compose import compose
 from .config import ProjectConfig, Settings, home
 from .context import ContextPackager, manifest, references, repo_map
-from .contract import ContextPack, Handoff, SkillReference, sha256
+from .contract import ContextPack, Handoff, SkillReference
 from .db import DB, now
+from .definitions import Agent, Composed, Work
 from .envelope import handoff_from
 from .execution import Assignment, Blocked, Cancelled, ExecutionService, ForgeError, Outcome
-from .models import Design, Finding, Plan, Review, Revision, Stage, Status, TaskStatus, Triage
+from .models import (
+    Design,
+    Finding,
+    Plan,
+    PlanTask,
+    Review,
+    Revision,
+    Stage,
+    Status,
+    TaskStatus,
+    Triage,
+    plan_model,
+)
 from .process import is_alive, kill_tree
-from .projects import with_usual_tests
-from .registry import load_agents, load_skills
+from .projects import project_stack, with_usual_tests
+from .registry import Registry, RegistryError
+from .registry_store import RegistryStore
 from .router import Router
 from .scheduler import MemoryGate, ResourceGuard, run_graph
+from .select import match_agents, pick_agent, select_skills
 from .validate import check_acceptance, check_tests, proven_by_checks
 from .workspace import GitError, MergeConflict, Workspace, git, head
 
-CODE_AGENTS = ("backend-dev", "frontend-dev", "database-engineer")
+# What each stage needs, and who does it when an agent file from before capabilities names none.
+STAGES = {
+    "plan": (["requirements.analysis", "planning.delivery"], "cto"),
+    "design": (["architecture.design"], "architect"),
+    "triage": (["qa.failure_analysis"], "cto"),
+    "revise": (["planning.delivery", "qa.failure_analysis"], "cto"),
+    "review": (["review.change", "security.review"], "code-reviewer"),
+}
+FIXERS = {  # what each kind of fix needs
+    "code": (["backend.api"], "backend-dev"),
+    "tests": (["qa.test_design"], "test-engineer"),
+    "docs": (["docs.authoring"], "technical-writer"),
+}
 
 
 class Orchestrator:
@@ -48,10 +76,15 @@ class Orchestrator:
         gate: MemoryGate | None = None,
     ):
         self.db, self.settings, self.say = db, settings, say
-        self.agents, self.skills = load_agents(settings), load_skills()
+        self.store = RegistryStore(db)
+        self.registry = Registry.load(settings, off=self.store.off())
         self.router = Router(db, adapters or all_adapters(settings), settings.quota_cooldown_minutes)
         self.guard = ResourceGuard(settings, gate)
         self.service = ExecutionService(db, settings, self.router, self.guard)
+
+    @property
+    def agents(self) -> dict[str, Agent]:
+        return self.registry.agents
 
     # ---- run records -------------------------------------------------------------------------
 
@@ -211,7 +244,9 @@ class Orchestrator:
             raise ForgeError(f"run {run_id} is already running (pid {run['owner_pid']})")
         # The commands may have been corrected since. Only the user can register them, never an agent.
         current = ProjectConfig.model_validate_json(self.project(run)["config"])
-        cfg = self.config(run).model_copy(update={"setup": current.setup, "checks": current.checks})
+        cfg = self.config(run).model_copy(
+            update={k: getattr(current, k) for k in ("setup", "checks", "skills", "resolutions")}
+        )
         extra = {"config": with_usual_tests(cfg, Path(self.project(run)["path"])).model_dump_json()}
         failed_fix = self.db.one(
             "SELECT 1 FROM tasks WHERE run_id = ? AND kind = 'fix' AND status = 'failed'", run_id
@@ -298,14 +333,58 @@ class Orchestrator:
     def _go(self, run_id: str, stage: Stage, **values) -> None:
         self.db.update("workflow_runs", run_id, stage=stage, **values)
 
-    # ---- calling an agent --------------------------------------------------------------------
+    # ---- choosing and calling an agent -------------------------------------------------------
+
+    def registry_for(self, run) -> Registry:
+        """The definitions as they are on disk now, with this project's own skills, checked and indexed."""
+        project = run["project_id"]
+        try:
+            found = Registry.load(
+                self.settings, project=Path(self.project(run)["path"]), off=self.store.off(project)
+            )
+        except RegistryError as e:
+            raise Blocked(f"the agent or skill definitions have errors. Fix them, then resume:\n{e}") from e
+        self.store.sync(found, project)
+        return found
+
+    def _agent_for(self, registry: Registry, needs: list[str], usual: str, writes=None, stack=()) -> Agent:
+        """The best agent for the needs, one whose engines are ready if possible."""
+
+        def no_engine(agent: Agent) -> str | None:
+            return None if self.router.candidates(agent)[0] else "none of its engines is ready"
+
+        for usable in (no_engine, None):
+            try:
+                return pick_agent(registry, needs, writes=writes, stack=stack, usable=usable)[0]
+            except RegistryError as e:
+                problem = e
+        if (agent := registry.agents.get(usual)) and agent.writes == writes and not agent.capabilities:
+            return agent
+        raise Blocked(f"no agent can do this work. {problem}")
+
+    def compose(self, run, registry: Registry, agent: Agent, body: str, work: Work, pack=None) -> Composed:
+        """The exact prompt for this work. It changes nothing, so a preview shows what would be sent."""
+        cfg = self.config(run)
+        try:
+            chosen = select_skills(
+                registry, agent, work, project=cfg, budget=self.settings.skill_budget_tokens
+            )
+            return compose(
+                registry, agent, chosen, body, rules=prompts.RULES, project=cfg, stack=work.stack, pack=pack
+            )
+        except RegistryError as e:
+            raise Blocked(
+                f"the skills for {agent.id} could not be chosen. Fix this, then resume:\n{e}"
+            ) from e
 
     async def call(
         self,
         run,
-        agent_id: str,
+        registry: Registry,
+        agent: Agent,
         prompt: str,
         cwd: Path,
+        work: Work,
         *,
         schema: type[BaseModel] | None = None,
         task=None,
@@ -313,29 +392,50 @@ class Orchestrator:
         pack: ContextPack | None = None,
         save_partial: Callable[[], None] = lambda: None,
     ) -> Outcome:
-        agent, run_id, ws = self.agents[agent_id], run["id"], self.workspace(run)
+        run_id, ws = run["id"], self.workspace(run)
         for name in json.loads(run["attachments"]):
             write_context(
                 cwd, f"attachments/{name}", (self.run_dir(run_id) / "attachments" / name).read_bytes()
             )
         plan = Plan.model_validate_json(run["plan"]) if run["plan"] else None
-        work = Assignment(
+        composed = self.compose(run, registry, agent, prompt, work, pack)
+        task_id = task["key"] if task else run["stage"]
+        context_id = self.store.record_context(composed, run_id=run_id, stage=run["stage"], task_id=task_id)
+        skills = [e for e in composed.entries if e.item_type == "skill" and e.included]
+        self.note(
+            run_id,
+            "skills",
+            f"{agent.id} gets {', '.join(s.item_id for s in skills) or 'no skills'} for {task_id}",
+        )
+        assignment = Assignment(
             workflow_run_id=run_id, project_id=str(run["project_id"]), stage=run["stage"],
-            task_id=task["key"] if task else run["stage"], agent=agent, workspace=ws, cwd=cwd,
-            prompt=prompts.role(agent, self.skills) + prompt, paths=self.config(run).paths,
+            task_id=task_id, agent=agent, workspace=ws, cwd=cwd,
+            prompt=composed.prompt, composed=composed, context_id=context_id, paths=self.config(run).paths,
             task_row_id=task["id"] if task else None, schema=schema, avoid=avoid,
-            allow_manifests=bool(plan and plan.new_dependencies),
+            allow_manifests=bool(plan and plan.new_dependencies and prompts.may_add_packages(agent)),
             context_refs=references(pack) if pack else [], context_tokens=pack.estimated_tokens if pack else None,
-            skill_refs=[SkillReference(name=n, content_hash=sha256(self.skills[n].body)) for n in agent.skills],
+            skill_refs=[SkillReference(name=s.item_id, version=s.version, content_hash=s.content_hash) for s in skills],
         )  # fmt: skip
         if pack:
-            self.artifact(run_id, "context", f"context-{work.task_id}.json", manifest(pack))
+            self.artifact(run_id, "context", f"context-{task_id}.json", manifest(pack))
         return await self.service.run(
-            work,
+            assignment,
             cancelled=lambda: self._cancelled(run_id),
             note=lambda kind, message: self.note(run_id, kind, message),
             save_partial=save_partial,
         )
+
+    async def _ask_stage(self, run, name: str, prompt: str, cwd: Path, **kw) -> Outcome:
+        """Have the agent for a planning, design, triage or review step answer."""
+        needs, usual = STAGES[name]
+        registry, stack = self.registry_for(run), project_stack(self.config(run), cwd)
+        agent = self._agent_for(registry, needs, usual, stack=stack)
+        pack = kw.get("pack")
+        files = [i.path for i in pack.relevant_files] if pack else []
+        work = Work(
+            kind=name, capabilities=needs, text=f"{run['request']}\n{run['notes']}", files=files, stack=stack
+        )
+        return await self.call(run, registry, agent, prompt, cwd, work, **kw)
 
     def _context(self, run, cwd: Path, summary: str, text: str = "", hints=(), acceptance=()) -> ContextPack:
         packager = ContextPackager(cwd, self.settings.context_budget_tokens, self.config(run).paths)
@@ -361,8 +461,16 @@ class Orchestrator:
         cwd = ws.ensure_main(run["base_sha"])
         already_failing = await self._baseline(run, ws)
         pack = self._context(run, cwd, run["request"])
-        prompt = prompts.plan(run, self.config(run), already_failing, pack, repo_map(cwd))
-        plan: Plan = (await self.call(run, "cto", prompt, cwd, schema=Plan, pack=pack)).data
+        registry, stack = self.registry_for(run), project_stack(self.config(run), cwd)
+        writers = [
+            a for a in registry.agents.values()
+            if a.writes and not (a.project_types and stack and not set(a.project_types) & set(stack))
+        ]  # fmt: skip
+        prompt = prompts.plan(run, self.config(run), already_failing, pack, repo_map(cwd), writers)
+        offered = sorted({c for a in writers for c in a.capabilities})
+        schema = plan_model({a.id: a.writes for a in writers}, offered)
+        plan: Plan = (await self._ask_stage(run, "plan", prompt, cwd, schema=schema, pack=pack)).data
+        plan = self._assign(run, plan, registry, stack)
         self.db.update("workflow_runs", run["id"], plan=plan.model_dump_json())
         path = self.artifact(run["id"], "plan", "plan.md", report.plan_markdown(plan))
         if plan.open_questions:
@@ -396,12 +504,35 @@ class Orchestrator:
                 "project settings, then resume"
             )
 
+    def _assign(self, run, plan: Plan, registry: Registry, stack: list[str]) -> Plan:
+        """Give each task to an agent that offers what it needs, if the planner named one that does not."""
+        tasks = []
+        for t in plan.tasks:
+            agent = registry.agent(t.agent)
+            if any(registry.meets(agent.capabilities, need) is None for need in t.capabilities):
+                try:
+                    found, match = pick_agent(registry, t.capabilities, writes=agent.writes, stack=stack)
+                    self.note(
+                        run["id"], "plan", f"task {t.key} goes to {found.id}, not {t.agent}: {match.reason}"
+                    )
+                    t = t.model_copy(update={"agent": found.id})
+                except RegistryError:
+                    needs = ", ".join(t.capabilities)
+                    self.note(
+                        run["id"], "plan", f"no single agent offers {needs}; {t.agent} keeps task {t.key}"
+                    )
+            tasks.append(PlanTask(**t.model_dump()))
+        return Plan(**plan.model_dump(exclude={"tasks"}), tasks=tasks)
+
     def _create_tasks(self, run_id: str, plan: Plan) -> None:
         ids = {}
         for t in plan.tasks:
+            needs = [c for c in t.capabilities if c in self.registry.capabilities]
+            match = next((m for m in match_agents(self.registry, needs) if m.agent == t.agent), None)
             ids[t.key] = self.db.insert(
                 "tasks", run_id=run_id, key=t.key, kind="build", title=t.title, description=t.description,
                 agent=t.agent, acceptance=json.dumps(t.acceptance), status=TaskStatus.PENDING,
+                capabilities=json.dumps(t.capabilities), agent_reason=match.reason if match else "",
             )  # fmt: skip
         for t in plan.tasks:
             for dep in set(t.depends_on):
@@ -413,7 +544,7 @@ class Orchestrator:
         text = "\n".join([*plan.requirements, *(t.description for t in plan.tasks)])
         pack = self._context(run, cwd, plan.summary, text)
         prompt = prompts.design(run, pack, repo_map(cwd))
-        design: Design = (await self.call(run, "architect", prompt, cwd, schema=Design, pack=pack)).data
+        design: Design = (await self._ask_stage(run, "design", prompt, cwd, schema=Design, pack=pack)).data
         self.artifact(run["id"], "design", "design.md", report.design_markdown(design))
         self._go(run["id"], Stage.BUILD, design=design.model_dump_json())
 
@@ -438,18 +569,15 @@ class Orchestrator:
         self._go(run_id, Stage.CHECK)
 
     async def _task(self, run, task_id: int) -> bool:
-        run_id, ws, cfg = run["id"], self.workspace(run), self.config(run)
+        run_id, ws = run["id"], self.workspace(run)
         task = self.db.one("SELECT * FROM tasks WHERE id = ?", task_id)
         cwd, sha = ws.create_task(task["key"])
         self.db.update("tasks", task_id, status=TaskStatus.RUNNING, base_sha=sha)
-        design = Design.model_validate_json(run["design"])
-        acceptance = json.loads(task["acceptance"])
-        text = task["description"] + "\n" + design.interfaces
-        pack = self._context(run, cwd, task["title"], text, design.files, acceptance)
         try:
-            prompt = prompts.task(run, task, cfg, pack, self._handoffs(run, task), repo_map(cwd))
+            registry = self.registry_for(run)
+            agent, prompt, work, pack = self.task_work(run, task, cwd, registry)
             done = await self.call(
-                run, task["agent"], prompt, cwd, task=task, pack=pack,
+                run, registry, agent, prompt, cwd, work, task=task, pack=pack,
                 save_partial=lambda: self._save_partial(run_id, ws, task["key"], "rejected"),
             )  # fmt: skip
             result, engine = done.result, done.engine
@@ -471,12 +599,56 @@ class Orchestrator:
         self.note(run_id, "task", f"{task['key']} done ({engine})")
         return True
 
-    def _handoffs(self, run, task) -> list[Handoff]:
+    def task_work(
+        self, run, task, cwd: Path, registry: Registry, agent_id: str | None = None
+    ) -> tuple[Agent, str, Work, ContextPack]:
+        """Everything about a task that goes into its prompt. It starts nothing."""
+        cfg, name = self.config(run), agent_id or task["agent"]
+        if (agent := registry.agents.get(name)) is None:
+            gone = "is turned off" if name in registry.all_agents else "does not exist"
+            raise Blocked(f"{name} {gone}. Turn it on with `forge agent enable {name}`, or add its file")
+        design = Design.model_validate_json(run["design"])
+        text = task["description"] + "\n" + design.interfaces
+        pack = self._context(run, cwd, task["title"], text, design.files, json.loads(task["acceptance"]))
+        writers = {a.id for a in registry.all_agents.values() if a.writes == "docs"}
+        docs_task = agent.writes == "code" and task["kind"] == "build" and any(
+            t.agent in writers for t in Plan.model_validate_json(run["plan"]).tasks
+        )  # fmt: skip
+        prompt = prompts.task(
+            run, task, cfg, pack, self._handoffs(run, task, agent), repo_map(cwd), agent, docs_task
+        )
+        needs = json.loads(task["capabilities"]) or list(agent.capabilities)
+        if task["kind"] == "fix" and agent.writes != "docs":
+            needs = list(dict.fromkeys([*needs, "qa.failure_analysis"]))
+        files = [i.path for i in pack.relevant_files] + [_path_in(f) for f in design.files]
+        said = "\n".join([task["title"], text, run["request"], run["notes"]])
+        work = Work(
+            kind=task["kind"], capabilities=needs, text=said, files=list(dict.fromkeys(filter(None, files))),
+            stack=project_stack(cfg, cwd),
+        )  # fmt: skip
+        return agent, prompt, work, pack
+
+    def preview(self, task, agent_id: str | None = None) -> Composed:
+        """What the task's next prompt would be. No engine starts, and nothing is recorded or changed."""
+        run = dict(self.row(task["run_id"]))
+        if not run["design"]:
+            empty = Design(overview="(not designed yet)", files=[], interfaces="", decisions=[])
+            run["design"] = empty.model_dump_json()
+        main = self.workspace(run).main
+        cwd = main if (main / ".git").exists() else Path(self.project(run)["path"])
+        project = run["project_id"]
+        registry = Registry.load(
+            self.settings, project=Path(self.project(run)["path"]), off=self.store.off(project)
+        )
+        agent, body, work, pack = self.task_work(run, task, cwd, registry, agent_id)
+        return self.compose(run, registry, agent, body, work, pack)
+
+    def _handoffs(self, run, task, agent: Agent) -> list[Handoff]:
         """What finished tasks this one builds on left behind.
 
-        The test engineer gets none: tests come from the requirements, not from what the developer says.
+        Whoever writes tests gets none: tests come from the requirements, not from what the developer says.
         """
-        if task["agent"] == "test-engineer":
+        if agent.writes == "tests":
             return []
         rows = self.db.all(
             """SELECT t.*, (SELECT changed_files FROM agent_runs a WHERE a.task_id = t.id AND a.status = 'succeeded'
@@ -511,10 +683,12 @@ class Orchestrator:
         self._check_fix_budget(run, f"checks still failing: {', '.join(r.name for r in failed)}")
         pack = self._context(run, cwd, "Failed checks", "\n".join(r.detail for r in failed))
         prompt = prompts.triage(run, cfg, failed, pack)
-        t: Triage = (await self.call(run, "cto", prompt, cwd, schema=Triage, pack=pack)).data
+        t: Triage = (await self._ask_stage(run, "triage", prompt, cwd, schema=Triage, pack=pack)).data
         if t.environment_problem:
             raise Blocked(f"checks fail because of the environment, not the code: {t.cause}")
-        fixes = {self._coder(run): t.code_instructions, "test-engineer": t.test_instructions}
+        fixes = {
+            self._fixer(run, "code"): t.code_instructions, self._fixer(run, "tests"): t.test_instructions,
+        }  # fmt: skip
         output = "\n\n".join(f"## {r.name}\n{r.detail[-3000:]}" for r in failed)
         fixes = {
             a: f"Cause: {t.cause}\n\n{text}\n\nCheck output:\n{output}"
@@ -528,18 +702,19 @@ class Orchestrator:
     async def _stage_review(self, run) -> None:
         run_id, ws = run["id"], self.workspace(run)
         cwd = ws.ensure_main(run["base_sha"])
+        coders = [a.id for a in self.registry.all_agents.values() if a.writes == "code"]
         authors = {
             r["engine"]
             for r in self.db.all(
                 f"""SELECT DISTINCT engine FROM agent_runs WHERE run_id = ? AND task_id IS NOT NULL
-                    AND status = 'succeeded' AND agent IN ({",".join("?" * len(CODE_AGENTS))})""",
-                run_id, *CODE_AGENTS,
+                    AND status = 'succeeded' AND agent IN ({",".join("?" * len(coders))})""",
+                run_id, *coders,
             )
         }  # fmt: skip
         write_context(cwd, "changes.diff", ws.diff(run["base_sha"]))
         checks = self.checks(run_id)
-        done = await self.call(
-            run, "code-reviewer", prompts.review(run, checks), cwd, schema=Review, avoid=authors
+        done = await self._ask_stage(
+            run, "review", prompts.review(run, checks), cwd, schema=Review, avoid=authors
         )
         review, engine = done.data, done.engine
         criteria = Plan.model_validate_json(run["plan"]).acceptance_criteria
@@ -579,7 +754,7 @@ class Orchestrator:
         self._check_fix_budget(
             run, f"review still reports {len(serious)} serious problems: {serious[0].issue}"
         )
-        owner = {"code": self._coder(run), "tests": "test-engineer", "docs": "technical-writer"}
+        owner = {area: self._fixer(run, area) for area in {f.area for f in serious}}
         fixes: dict[str, str] = {}
         for f in serious:
             line = f"- [{f.severity}] {f.file}: {f.issue}\n  Suggestion: {f.suggestion}\n"
@@ -589,13 +764,13 @@ class Orchestrator:
     async def _stage_revise(self, run) -> None:
         cwd = self.workspace(run).ensure_main(run["base_sha"])
         prompt = prompts.revise(run, self.config(run))
-        r: Revision = (await self.call(run, "cto", prompt, cwd, schema=Revision)).data
+        r: Revision = (await self._ask_stage(run, "revise", prompt, cwd, schema=Revision)).data
         fixes = {
-            self._coder(run): r.code_instructions,
-            "test-engineer": r.test_instructions,
-            "technical-writer": r.docs_instructions,
+            "code": r.code_instructions,
+            "tests": r.test_instructions,
+            "docs": r.docs_instructions,
         }
-        fixes = {agent: text for agent, text in fixes.items() if text.strip()}
+        fixes = {self._fixer(run, area): text for area, text in fixes.items() if text.strip()}
         if not fixes:
             raise Blocked("no change was identified for your feedback; cancel this run or start a new one")
         self._start_fixes(run, fixes)
@@ -616,9 +791,16 @@ class Orchestrator:
         path = self.run_dir(run_id) / name
         return [CheckResult(**r) for r in json.loads(path.read_text("utf-8"))] if path.exists() else []
 
-    def _coder(self, run) -> str:
-        used = {t.agent for t in Plan.model_validate_json(run["plan"]).tasks} & set(CODE_AGENTS)
-        return used.pop() if len(used) == 1 else "backend-dev"
+    def _fixer(self, run, area: str) -> str:
+        """Who repairs code, tests or docs: the agent that wrote them, if only one did."""
+        rows = self.db.all("SELECT DISTINCT agent FROM tasks WHERE run_id = ? AND kind = 'build'", run["id"])
+        writers = {a.id for a in self.registry.agents.values() if a.writes == area}
+        used = {r["agent"] for r in rows} & writers
+        if len(used) == 1:
+            return used.pop()
+        needs, usual = FIXERS[area]
+        stack = project_stack(self.config(run), self.workspace(run).main)
+        return self._agent_for(self.registry, needs, usual, writes=area, stack=stack).id
 
     def _check_fix_budget(self, run, problem: str) -> None:
         if run["fix_round"] >= self.settings.max_fix_rounds:
@@ -639,6 +821,12 @@ class Orchestrator:
                 "tasks", run_id=run["id"], key=f"fix-{i}", kind="fix", title=f"Fix {i} ({agent})", description=text,
                 agent=agent, acceptance="[]", status=TaskStatus.PENDING,
             )  # fmt: skip
+
+
+def _path_in(text: str) -> str:
+    """The path at the start of a design's file entry, such as "src/app.py: the routes"."""
+    found = re.match(r"[\s`*-]*([\w./\\@+\[\]-]*[\w\]])", text)
+    return found[1].replace("\\", "/") if found and re.search(r"[./\\]", found[1]) else ""
 
 
 def drive(orc: Orchestrator, run_id: str) -> str:

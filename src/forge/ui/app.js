@@ -167,7 +167,7 @@ function drawThread() {
       else out.push(el("div", { class: "line" }, delivery ? "An earlier delivery" : t.ask === "questions" ? "The plan had questions" : "An earlier plan"));
       const said = { approved: delivery ? "Accepted" : t.ask === "questions" ? "" : "Approved", rejected: "" }[t.decision];
       if (said != null && (said || t.comment)) out.push(el("div", { class: "me" }, [said, t.comment].filter(Boolean).join(": ")));
-    } else if (t.kind === "agent" || t.kind === "blocked" || / created$/.test(t.message)) continue;
+    } else if (t.kind === "agent" || t.kind === "skills" || t.kind === "blocked" || / created$/.test(t.message)) continue;
     else {
       const tone = /FAILED|WARNING/.test(t.message) || t.kind === "retry" ? " bad" : t.kind === "task" || /passed|delivered/.test(t.message) ? " good" : "";
       out.push(el("div", { class: "line" + tone }, el("b", {}, LINES[t.kind] || t.kind), " ", t.kind === "task" ? t.message.replace(" done (", " (") : t.message));
@@ -305,6 +305,11 @@ function drawRail() {
 const NODES = { cto: ["CTO", 340, 52], architect: ["ARC", 520, 84], "backend-dev": ["BE", 618, 176], "frontend-dev": ["FE", 588, 296], "database-engineer": ["DB", 430, 346],
   "test-engineer": ["QA", 250, 346], checks: ["RUN", 92, 296], "code-reviewer": ["REV", 62, 176], "technical-writer": ["DOC", 160, 84] };
 const SHORT = { cto: "CTO", architect: "Architect", "backend-dev": "Backend", "frontend-dev": "Frontend", "database-engineer": "Database", "test-engineer": "Tests", checks: "Check runner", "code-reviewer": "Reviewer", "technical-writer": "Writer" };
+const SPARE = [[340, 346], [510, 346], [170, 346]];
+// Agents added in agents/*.yaml get a free place on the map.
+const mapNodes = () => ({ ...NODES, ...Object.fromEntries((S.state?.agents || []).filter((a) => !NODES[a.id]).slice(0, SPARE.length)
+  .map((a, i) => [a.id, [a.id.slice(0, 3).toUpperCase(), ...SPARE[i]]])) });
+const shortName = (id) => SHORT[id] || agentName(id);
 const VERB = { read: "Reading", search: "Searching", edit: "Editing", denied: "Blocked:", say: "" };
 function nodeStates() {
   const r = S.run, out = {};
@@ -318,13 +323,13 @@ function nodeStates() {
 }
 function drawMap(states) {
   const cx = 340, cy = 200, r = S.run, links = [], nodes = [], going = Object.values(states).includes("live");
-  for (const [id, [mark, x, y]] of Object.entries(NODES)) {
+  for (const [id, [mark, x, y]] of Object.entries(mapNodes())) {
     const st = states[id] || "idle";
     links.push(svg("line", { class: "link " + st, x1: cx, y1: cy, x2: x, y2: id === "cto" ? y + 52 : y }));
     const choose = () => { S.filter = S.filter === id || id === "checks" ? null : id; setTab(id === "checks" ? "tasks" : "activity"); };
-    const g = svg("g", { class: `node ${st}${S.filter === id ? " picked" : ""}`, tabindex: 0, role: "button", "aria-label": `${SHORT[id]}: ${st === "live" ? "working" : st}` },
+    const g = svg("g", { class: `node ${st}${S.filter === id ? " picked" : ""}`, tabindex: 0, role: "button", "aria-label": `${shortName(id)}: ${st === "live" ? "working" : st}` },
       svg("circle", { class: "disc", cx: x, cy: y, r: 27 }), st === "live" ? svg("circle", { class: "ring", cx: x, cy: y, r: 32 }) : null,
-      svg("text", { class: "mark", x, y: y + 5 }, mark), svg("text", { x, y: y + 45 }, SHORT[id]));
+      svg("text", { class: "mark", x, y: y + 5 }, mark), svg("text", { x, y: y + 45 }, shortName(id)));
     g.addEventListener("click", choose);
     g.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); choose(); } });
     nodes.push(g);
@@ -336,7 +341,7 @@ function drawMap(states) {
 }
 function drawNow() {
   const live = S.run?.status === "running" ? S.run.attempts.filter((a) => a.status === "running") : [];
-  const rows = live.map((a) => [SHORT[a.agent] || a.agent, a.now ? `${VERB[a.now.kind] ?? ""} ${a.now.text}`.trim() : "Thinking", clock(a.seconds), a.engine]);
+  const rows = live.map((a) => [shortName(a.agent), a.now ? `${VERB[a.now.kind] ?? ""} ${a.now.text}`.trim() : "Thinking", clock(a.seconds), a.engine]);
   if (!rows.length && S.run?.status === "running" && ["check", "plan"].includes(S.run.stage)) rows.push(["Check runner", "Running the project's checks", "", ""]);
   $("now").replaceChildren(...rows.map(([who, what, time, engine]) => el("div", {}, el("b", {}, who), el("span", { title: what }, what), el("time", {}, [engine, time].filter(Boolean).join(" · ")))));
 }
@@ -347,12 +352,19 @@ const percent = (v) => (v == null ? "no data" : Math.round(v * 100) + "%");
 const spent = (s) => (s == null ? "no data" : clock(Math.round(s)));
 const total = (t) => count(t.total) + (t.total != null && t.unreported ? ` (${t.unreported} not reported)` : "");
 
+function skillList(s) {
+  if (!s) return null;
+  const names = s.sent.map((k) => k.id.split(".")[1]).join(", ") || "none";
+  const line = (k) => el("li", {}, el("b", {}, `${k.id} ${k.version}`), ` ${k.why}`);
+  return el("details", { class: "skills" }, el("summary", {}, `Skills: ${names}`), el("ul", {}, s.sent.map(line)),
+    s.left_out.length ? [el("span", {}, "Left out"), el("ul", {}, s.left_out.map(line))] : null);
+}
 function attemptLine(a, who) {
   const t = a.tokens;
   const facts = [a.outcome, clock(a.seconds), t && `${count(t.in)} tokens in, ${count(t.out)} out${t.estimated ? " (estimated)" : ""}`,
     a.files.length && `${a.files.length} ${a.files.length === 1 ? "file" : "files"}`].filter(Boolean).join(" · ");
   return el("small", {}, `${who ? who + " on " : ""}${engineName(a.engine)}: ${facts}`,
-    a.error && el("span", { class: "why" }, a.error), a.next && el("span", { class: "why" }, "Next: " + a.next));
+    a.error && el("span", { class: "why" }, a.error), a.next && el("span", { class: "why" }, "Next: " + a.next), skillList(a.skills));
 }
 
 function metricsTable({ overall, engines }) {
@@ -385,7 +397,7 @@ const drawPanel = attempt(async () => {
   const box = $("panel"), id = S.runId, tab = S.tab, empty = (t) => el("p", { class: "empty" }, t);
   for (const b of document.querySelectorAll("[role=tab]")) b.setAttribute("aria-selected", b.dataset.tab === tab);
   box.setAttribute("aria-labelledby", "tab-" + tab);
-  $("filter").hidden = !S.filter || tab !== "activity"; $("filter").textContent = `Only ${SHORT[S.filter] || ""} ×`;
+  $("filter").hidden = !S.filter || tab !== "activity"; $("filter").textContent = `Only ${S.filter ? shortName(S.filter) : ""} ×`;
   if (tab === "engines") return drawEnginesTab(box, id);
   if (!S.run) return when("panel", [tab, id], () => box.replaceChildren(empty({ activity: "Each agent's steps appear here while it works.", tasks: "The plan's tasks appear here.", changes: "Changed files appear here." }[tab])));
   if (tab === "activity") {
@@ -393,7 +405,7 @@ const drawPanel = attempt(async () => {
     if (S.runId !== id || S.tab !== tab) return;
     when("panel", [tab, id, S.filter, steps], () => {
       const end = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
-      box.replaceChildren(...(steps.length ? steps.map((s) => el("div", { class: "step " + s.kind }, el("span", { title: `${agentName(s.agent)} on ${s.engine}` }, SHORT[s.agent] || s.agent), el("span", {}, { read: "reads", search: "searches", edit: "edits", denied: "blocked", say: "says" }[s.kind]), el("span", {}, s.kind === "say" ? inline(s.text) : s.text))) : [empty("No steps yet.")]));
+      box.replaceChildren(...(steps.length ? steps.map((s) => el("div", { class: "step " + s.kind }, el("span", { title: `${agentName(s.agent)} on ${s.engine}` }, shortName(s.agent)), el("span", {}, { read: "reads", search: "searches", edit: "edits", denied: "blocked", say: "says" }[s.kind]), el("span", {}, s.kind === "say" ? inline(s.text) : s.text))) : [empty("No steps yet.")]));
       if (end) box.scrollTop = box.scrollHeight;
     });
   } else if (tab === "tasks") when("panel", [tab, id, S.run.tasks, S.run.checks, S.run.attempts.map((a) => [a.id, a.status])], () => {
@@ -401,7 +413,7 @@ const drawPanel = attempt(async () => {
     box.replaceChildren(...(tasks.length ? tasks.map((t) => {
       const tries = attempts.filter((a) => a.task === t.id), after = t.after.map((i) => tasks.find((x) => x.id === i)?.title);
       return el("div", { class: "task" }, el("div", {}, el("span", { class: "dot " + (color[t.status] || "") }), el("span", {}, t.title)),
-        el("small", {}, `${agentName(t.agent)}, ${t.status}${after.length && t.status === "pending" ? `, after ${after.join(" and ")}` : ""}`),
+        el("small", {}, `${agentName(t.agent)}${t.why_agent ? ` (${t.why_agent})` : ""}, ${t.status}${after.length && t.status === "pending" ? `, after ${after.join(" and ")}` : ""}`),
         tries.map((a) => attemptLine(a)));
     }) : [empty("The plan's tasks appear here once you approve it.")]),
     ...(other.length ? [el("div", { class: "task" }, el("div", {}, el("span", {}, "Planning and review")), other.map((a) => attemptLine(a, agentName(a.agent))))] : []),

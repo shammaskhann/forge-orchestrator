@@ -109,7 +109,8 @@ def state(db: DB, orc: Orchestrator) -> dict:
             for r in runs
         ],
         "agents": [
-            {"id": a.id, "name": a.name, "department": a.department, "engines": a.engines, "skills": a.skills,
+            {"id": a.id, "name": a.name, "department": a.department, "engines": a.engines,
+             "skills": [*a.required_skills, *a.skills], "purpose": a.purpose, "capabilities": a.capabilities,
              "writes": a.writes}
             for a in orc.agents.values()
         ],
@@ -118,7 +119,20 @@ def state(db: DB, orc: Orchestrator) -> dict:
     }  # fmt: skip
 
 
-def _attempt(r) -> dict:
+def _skills(db: DB, run_id: str) -> dict[str, dict]:
+    """context id -> the skills sent, and those left out, each with the reason."""
+    found: dict[str, dict] = {}
+    for i in db.all(
+        "SELECT * FROM run_context_items WHERE run_id = ? AND item_type = 'skill' ORDER BY id", run_id
+    ):
+        lists = found.setdefault(i["context_id"], {"sent": [], "left_out": []})
+        lists["sent" if i["included"] else "left_out"].append(
+            {"id": i["item_id"], "version": i["version"], "why": i["selection_reason"]}
+        )
+    return found
+
+
+def _attempt(r, skills: dict) -> dict:
     end = datetime.fromisoformat(r["ended_at"]) if r["ended_at"] else datetime.now(UTC)
     usage = json.loads(r["usage"] or "{}")
     steps = read_activity(r["engine"], r["log_dir"], 1) if r["status"] == "running" else []
@@ -129,6 +143,7 @@ def _attempt(r) -> dict:
         "seconds": round((end - datetime.fromisoformat(r["started_at"])).total_seconds()),
         "peak_mb": r["peak_mb"], "usd": usage.get("estimated_usd"),
         "files": json.loads(r["changed_files"] or "[]"), "now": steps[0] if steps else None,
+        "skills": skills.get(r["context_id"]),
     }  # fmt: skip
 
 
@@ -161,6 +176,7 @@ def run_detail(db: DB, orc: Orchestrator, run_id: str) -> dict:
     report = folder / "report.md"
     tasks = db.all("SELECT * FROM tasks WHERE run_id = ? ORDER BY id", run_id)
     attempts = db.all("SELECT * FROM agent_runs WHERE run_id = ? ORDER BY id", run_id)
+    skills = _skills(db, run_id)
     return {
         "id": run_id, "project": r["project_id"], "request": r["request"], "stage": r["stage"],
         "status": _status(r), "reason": r["reason"], "created_at": r["created_at"],
@@ -172,10 +188,10 @@ def run_detail(db: DB, orc: Orchestrator, run_id: str) -> dict:
         "checks": [{"name": c.name, "passed": c.passed, "detail": c.detail[-3000:]} for c in orc.checks(run_id)],
         "tasks": [
             {"id": t["id"], "key": t["key"], "kind": t["kind"], "title": t["title"], "agent": t["agent"],
-             "status": t["status"], "after": deps.get(t["id"], [])}
+             "status": t["status"], "why_agent": t["agent_reason"], "after": deps.get(t["id"], [])}
             for t in tasks
         ],
-        "attempts": [_attempt(a) for a in attempts], "timeline": _timeline(db, run_id),
+        "attempts": [_attempt(a, skills) for a in attempts], "timeline": _timeline(db, run_id),
         "report": report.read_text("utf-8") if report.exists() and pending and pending["kind"] == "delivery"
         or r["status"] == Status.DELIVERED and report.exists() else None,
         "server_time": time.time(),

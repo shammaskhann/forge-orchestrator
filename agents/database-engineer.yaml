@@ -1,9 +1,13 @@
 id: database-engineer
 name: Database Engineer
+version: 1.1.0
 department: engineering
+purpose: Schemas, migrations and queries.
 profile: code_implementation
+capabilities: [database.schema, database.query]
 writes: code
-skills: [debugging]
+required_skills: [secure-coding]
+skills: [database-design, debugging]
 timeout_minutes: 30
 instructions: >
   You design schemas, migrations and queries. Every migration must be safe on existing data.

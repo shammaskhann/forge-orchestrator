@@ -106,6 +106,10 @@ class RunRepository:
         log_dir: str,
         context_tokens: int | None,
         workflow_run_id: str,
+        context_id: str | None = None,
+        context_hash: str | None = None,
+        agent_version: str | None = None,
+        agent_hash: str | None = None,
     ) -> int:
         stamp = now()
         return self.db.insert(
@@ -115,6 +119,8 @@ class RunRepository:
             correlation_id=request.metadata.correlation_id or workflow_run_id,
             idempotency_key=request.metadata.idempotency_key or None,
             prompt_hash=sha256(request.prompt), context_tokens=context_tokens,
+            context_id=context_id, context_hash=context_hash, agent_version=agent_version,
+            agent_hash=agent_hash,
         )  # fmt: skip
 
     def record(self, event: ExecutionEvent) -> None:

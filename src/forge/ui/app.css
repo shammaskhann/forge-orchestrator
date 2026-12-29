@@ -115,7 +115,8 @@ main { flex: 1; min-height: 0; display: grid; grid-template-columns: 232px minma
 .step > :first-child { color: var(--ember); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .step > :nth-child(2) { color: var(--soft); } .step > :last-child { font-family: var(--mono); overflow-wrap: anywhere; }
 .step.say > :last-child { font-family: inherit; } .step.denied > :nth-child(2) { color: var(--bad); }
 .task { padding: 8px 0; border-bottom: 1px solid var(--line); } .task > div { display: flex; gap: 8px; align-items: baseline; } .task small { color: var(--soft); display: block; padding-left: 16px; font-size: 12.5px; }
-.task small .why { display: block; padding-left: 12px; overflow-wrap: anywhere; } .task small.skipped { color: var(--bad); }
+.task small .why { display: block; padding-left: 12px; overflow-wrap: anywhere; } .skills { padding-left: 12px; } .skills summary { cursor: pointer; } .skills ul { margin: 2px 0 6px; padding-left: 16px; overflow-wrap: anywhere; }
+.task small.skipped { color: var(--bad); }
 .panel h3 { font-size: 14px; margin: 16px 0 2px; }
 .metrics { width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
 .metrics th, .metrics td { border-bottom: 1px solid var(--line); padding: 4px 10px 4px 0; text-align: left; vertical-align: top; }

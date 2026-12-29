@@ -70,7 +70,13 @@ FORGE uses the project's own wrapper. If a program is missing altogether, the ru
 | `forge events <run>` | Every step of every attempt: checks passed or failed, and what FORGE did next |
 | `forge bench` | Compare engines on 12 fixed tasks. Uses your quota; see [the benchmark](docs/BENCHMARK.md) |
 | `forge clean-logs` | Delete old logs of finished runs |
-| `forge agents`, `forge skills` | List the workforce |
+| `forge agent list`, `show`, `validate`, `enable`, `disable` | Look after the agents |
+| `forge skill list [words]`, `show`, `validate`, `enable`, `disable` | Look after the skills |
+| `forge skill explain-selection --task <run>/<task>` | Why each skill is sent or left out |
+| `forge context preview --task <run>/<task>` | Exactly what an agent would be sent, without calling a model |
+| `forge project validate [name]` | Check a project's `forge.yaml` and its own skills |
+| `forge registry doctor`, `forge registry events` | Check all definitions; see what changed and when |
+| `forge bench --selection` | Measure skill selection. Uses no quota |
 
 ## Settings
 
@@ -89,9 +95,60 @@ routing:                   # which engine does which work, best first
 retry:
   max_attempts: 2          # tries on one engine before moving to the next
 context_budget_tokens: 8000   # repository text sent with each task, estimated
+skill_budget_tokens: 2000     # skills sent with each task, estimated
 ```
 
-Agents are in `agents/*.yaml` and their know-how in `skills/*/SKILL.md`. Edit them freely.
+## Agents and skills
+
+Agents are in `agents/*.yaml` and their know-how in `skills/<scope>/<name>/SKILL.md`. FORGE sends an agent only the skills
+that fit the task and the project, and records why. To add one, add a file and run `forge registry doctor`:
+
+```yaml
+# agents/mobile-dev.yaml
+id: mobile-dev
+name: Mobile Developer
+version: 1.0.0
+department: engineering
+purpose: Phone apps.               # the planner reads this
+profile: code_implementation       # which engines, see routing above
+capabilities: [frontend.ui]        # ids from config/capabilities.yaml
+writes: code                       # code, tests, docs, or leave out for read-only
+permissions: {write_paths: ["mobile/**"]}   # optional, narrows it further
+required_skills: [secure-coding]   # always sent
+skills: [debugging]                # sent when they fit the work
+instructions: You build the phone app that the design describes.
+```
+
+```markdown
+---
+id: engineering.flutter
+name: Flutter
+version: 1.0.0
+description: Build Flutter screens.
+capabilities: [frontend.ui]
+project_types: [flutter]           # only for projects with this in their stack
+dependencies: ["global.secure-coding@^1.0"]
+references:                        # optional files, sent only when the task mentions a word
+  - {path: references/navigation.md, when: [navigation, route]}
+---
+- Short, concrete rules.
+```
+
+**Your project can have its own.** Put skills in `.forge/skills/<name>/SKILL.md` with the id `project.<name>`, and describe
+the project in `forge.yaml`. All of this is optional:
+
+```yaml
+stack: [java, spring-boot]         # found from your files if left out
+architecture: One module per feature; controllers call services.
+conventions: [Amounts are in cents]
+skills: [project.payments]         # send these whenever they cover the work
+resolutions: {error-format: project.payments}   # whom to follow where two skills disagree
+paths:
+  protected: ["src/legacy/**"]     # no agent may change these
+```
+
+A project skill can add to a shared one with `overrides: global.debugging`, or replace it with `mode: replace`. The
+security skill can only be added to. Keep passwords and keys out of `forge.yaml`: agents are sent this text.
 
 ## Limits you should know
 
@@ -109,6 +166,7 @@ More: [architecture](docs/ARCHITECTURE.md), [engine test results](docs/ENGINES.m
 ```powershell
 uv run pytest -n 4
 uv run ruff check src tests
+uv run forge bench --selection
 ```
 
 The tests use a scripted engine, real git repositories and real processes. They use no AI quota.

@@ -24,6 +24,7 @@ from .config import home, load_settings
 from .db import DB
 from .doctor import engine_status
 from .engine import ForgeError, Orchestrator
+from .registry import RegistryError
 from .workspace import GitError
 
 UI = Path(__file__).parent / "ui"
@@ -263,7 +264,7 @@ class Handler(BaseHTTPRequestHandler):
         except ValidationError as e:
             problems = "; ".join(f"{'.'.join(map(str, x['loc']))}: {x['msg']}" for x in e.errors()[:5])
             self._json(400, {"error": problems})
-        except (ForgeError, GitError) as e:
+        except (ForgeError, GitError, RegistryError) as e:
             self._json(409, {"error": str(e)})
         except (ValueError, TypeError, AttributeError) as e:
             self._json(400, {"error": f"bad request: {e}"})

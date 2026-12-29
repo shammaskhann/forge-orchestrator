@@ -93,6 +93,7 @@ class Settings(Strict):
     max_fix_rounds: int = Field(2, ge=0)
     max_turns: int = 60
     context_budget_tokens: int = Field(8000, ge=0)  # repository text put in one prompt, estimated
+    skill_budget_tokens: int = Field(2000, ge=0)  # skills put in one prompt, estimated
     quota_cooldown_minutes: int = 30
     engines: dict[Engine, EngineSettings] = {}
     # Free models may retain or train on prompts, so only reviewed ones may be used.
@@ -114,6 +115,7 @@ class Check(Strict):
 class Paths(Strict):
     tests: list[str] = ["tests/**"]
     docs: list[str] = ["docs/**", "README.md"]
+    protected: list[str] = []  # no agent may change these, on top of FORGE's own list
 
 
 class ProjectConfig(Strict):
@@ -122,6 +124,12 @@ class ProjectConfig(Strict):
     setup: list[Check] = []
     checks: list[Check] = Field(min_length=1)
     paths: Paths = Paths()
+    # The project profile. All of it is optional, and none of it may hold a secret.
+    stack: list[str] = []  # such as python or spring-boot; found from the project's files when empty
+    architecture: str = Field("", max_length=2000)  # what every agent should know about the structure
+    conventions: list[str] = Field([], max_length=20)
+    skills: list[str] = []  # project or shared skills to send whenever they cover the work
+    resolutions: dict[str, str] = {}  # rule name -> the skill to follow where two skills disagree
 
 
 def load_settings() -> Settings:

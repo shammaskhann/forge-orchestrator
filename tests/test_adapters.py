@@ -26,7 +26,7 @@ from forge.contract import (
 )
 from forge.models import Plan
 from forge.process import ProcResult, run_process
-from forge.registry import load_agents, load_skills
+from forge.registry import Registry, load_agents
 
 ENGINES = [Claude, Antigravity, OpenCode]
 
@@ -463,7 +463,7 @@ def test_schemas_have_no_references():
 
 
 def test_shipped_agents_and_skills_load():
-    assert len(load_agents()) == 8 and len(load_skills()) == 6
+    assert len(load_agents()) == 8 and len(Registry.load().skills) == 8
 
 
 def test_opencode_that_never_exits_is_stopped_and_its_answer_kept(tmp_path):

@@ -1,9 +1,9 @@
 """Workflow states and the structured answers agents must return."""
 
 from enum import StrEnum
-from typing import Literal
+from typing import ClassVar, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, create_model, model_validator
 
 
 class Status(StrEnum):
@@ -35,9 +35,6 @@ class TaskStatus(StrEnum):
     SUPERSEDED = "superseded"  # a fix that was dropped because the checks run again
 
 
-WriterAgent = Literal["backend-dev", "frontend-dev", "database-engineer", "test-engineer", "technical-writer"]
-
-
 class Answer(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -46,12 +43,15 @@ class PlanTask(Answer):
     key: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,23}$", description="short lowercase id, e.g. auth-api")
     title: str
     description: str
-    agent: WriterAgent
+    agent: str
+    capabilities: list[str] = Field([], description="What the task needs, from the list of its agent")
     depends_on: list[str]
     acceptance: list[str]
 
 
 class Plan(Answer):
+    testers: ClassVar[frozenset[str]] = frozenset()  # agents that write tests; one must get a task
+
     summary: str
     requirements: list[str] = Field(min_length=1)
     acceptance_criteria: list[str] = Field(min_length=1)
@@ -69,9 +69,8 @@ class Plan(Answer):
         for t in self.tasks:
             if unknown := set(t.depends_on) - set(keys):
                 raise ValueError(f"task {t.key} depends on unknown tasks {sorted(unknown)}")
-        agents = {t.agent for t in self.tasks}
-        if "test-engineer" not in agents:
-            raise ValueError("the plan needs at least one test-engineer task")
+        if self.testers and not self.testers & {t.agent for t in self.tasks}:
+            raise ValueError(f"the plan needs at least one {' or '.join(sorted(self.testers))} task")
         done: set[str] = set()
         while len(done) < len(keys):
             ready = {t.key for t in self.tasks if t.key not in done and set(t.depends_on) <= done}
@@ -79,6 +78,22 @@ class Plan(Answer):
                 raise ValueError("task dependencies contain a cycle")
             done |= ready
         return self
+
+
+def plan_model(writers: dict[str, str], capabilities: list[str]) -> type[Plan]:
+    """The plan a model must return when these agents (id -> what it writes) can be given tasks."""
+    task = create_model(
+        "PlanTask",
+        __base__=PlanTask,
+        agent=(Literal[tuple(sorted(writers))], ...),
+        capabilities=(
+            list[Literal[tuple(capabilities)]] if capabilities else list[str],
+            PlanTask.model_fields["capabilities"],
+        ),
+    )
+    model = create_model("Plan", __base__=Plan, tasks=(list[task], Field(min_length=1, max_length=12)))
+    model.testers = frozenset(a for a, writes in writers.items() if writes == "tests")
+    return model
 
 
 class Design(Answer):

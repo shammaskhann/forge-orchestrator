@@ -1,6 +1,10 @@
 ---
-name: test-design
+id: quality.test-design
+name: Test design
+version: 1.1.0
 description: Write automated tests from requirements. Use when creating or repairing tests.
+tags: [tests]
+capabilities: [qa.test_design]
 ---
 - Cover each acceptance criterion with at least one test. Name the test after the behaviour.
 - Include failure paths: invalid input, missing or expired credentials, reuse, boundaries and repeated calls.

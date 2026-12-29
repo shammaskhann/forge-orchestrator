@@ -36,6 +36,7 @@ from .contract import (
     utcnow,
 )
 from .db import DB
+from .definitions import Composed
 from .envelope import repair_prompt
 from .policy import Action, Decision, decide, retryable
 from .registry import Agent
@@ -78,6 +79,8 @@ class Assignment:
     context_refs: list[ContextReference] = field(default_factory=list)
     skill_refs: list[SkillReference] = field(default_factory=list)
     context_tokens: int | None = None
+    composed: Composed | None = None  # what the prompt was made of
+    context_id: str | None = None  # where that is recorded
 
 
 @dataclass
@@ -102,6 +105,7 @@ class ExecutionService:
     ) -> Outcome:
         """`note(kind, message)` tells the user; `save_partial` keeps a rejected diff before it is reset."""
         engines, problems = self.router.candidates(work.agent, work.avoid)
+        settings = self._limits(work.agent)
         for place, engine in enumerate(engines):
             first, history = work.prompt + self._schema_text(engine, work), []
             prompt = first
@@ -115,7 +119,7 @@ class ExecutionService:
                     data = check_format(result, work.schema)[1] if work.schema else None
                     return Outcome(result, engine.name, data)
                 decision = decide(
-                    error, attempts_on_engine=len(history) + 1, history=history, settings=self.settings,
+                    error, attempts_on_engine=len(history) + 1, history=history, settings=settings,
                     has_fallback=place + 1 < len(engines), wrote_files=bool(result.changed_files),
                 )  # fmt: skip
                 self._finish(work, request, result, gates, f"{decision.action}: {decision.reason}")
@@ -138,6 +142,14 @@ class ExecutionService:
                     raise Cancelled
         raise Blocked(self._failure(work, problems, "No engine is available for this work."))
 
+    def _limits(self, agent: Agent) -> Settings:
+        """An agent's own limit on attempts can lower the setting, never raise it."""
+        most = self.settings.retry.max_attempts
+        if agent.max_attempts is None or agent.max_attempts >= most:
+            return self.settings
+        retry = self.settings.retry.model_copy(update={"max_attempts": agent.max_attempts})
+        return self.settings.model_copy(update={"retry": retry})
+
     def _failure(self, work: Assignment, problems: list[str], advice: str) -> str:
         return f"{work.agent.id} could not finish. {' | '.join(problems[-4:])}. {advice}"
 
@@ -153,6 +165,7 @@ class ExecutionService:
     def _request(self, work: Assignment, engine: Adapter, prompt: str, attempt: int) -> ExecutionRequest:
         writes = work.agent.writes
         allowed = {"code": ["**"], "tests": work.paths.tests, "docs": work.paths.docs}.get(writes or "", [])
+        allowed = work.agent.permissions.write_paths or allowed
         contract = OutputContract(requires_changes=writes is not None)
         if work.schema:
             contract = OutputContract(
@@ -173,11 +186,14 @@ class ExecutionService:
     async def _attempt(self, work, engine: Adapter, prompt, number, cancelled, note, save_partial):
         """Launch once and judge the outcome. Engine failures come back as data."""
         request = self._request(work, engine, prompt, number)
+        authorize(work, engine, request)
         queued = utcnow()
         self.runs.create(
             request, stage=work.stage, task_row_id=work.task_row_id, model=engine.model,
             log_dir=str(log_dir_for(request)), context_tokens=work.context_tokens,
-            workflow_run_id=work.workflow_run_id,
+            workflow_run_id=work.workflow_run_id, context_id=work.context_id,
+            context_hash=work.composed and work.composed.context_hash,
+            agent_version=work.agent.version, agent_hash=work.agent.content_hash,
         )  # fmt: skip
         try:
             return await self._judge(work, engine, request, queued, cancelled, note, save_partial)
@@ -214,7 +230,7 @@ class ExecutionService:
             )
         gates = run_gates(
             result, schema=work.schema, writes=work.agent.writes, paths=work.paths, root=work.cwd,
-            allow_manifests=work.allow_manifests, requires_changes=work.agent.writes is not None,
+            allow_manifests=work.allow_manifests, write_paths=work.agent.permissions.write_paths, requires_changes=work.agent.writes is not None,
         )  # fmt: skip
         return result, gates, request
 
@@ -257,6 +273,23 @@ class ExecutionService:
             request, EventType.RUN_SUCCEEDED if good else end.get(result.status, EventType.RUN_FAILED)
         )
         self.runs.finish(result, gates, decision)
+
+
+def authorize(work: Assignment, engine: Adapter, request: ExecutionRequest) -> None:
+    """The last check before an engine starts. A prompt can ask for anything; only this and the gates decide."""
+    agent, problem = work.agent, None
+    if agent.permissions.shell or agent.permissions.network:
+        problem = "it asks for a shell or the network, which FORGE never gives"
+    elif request.writes and (agent.writes is None or not engine.can_write):
+        problem = f"it may not write files on {engine.name}"
+    elif work.allow_manifests and not (
+        agent.writes == "code" and agent.permissions.dependencies == "with_approval"
+    ):
+        problem = "it may not change dependency files"
+    elif work.composed and sha256(work.prompt) != work.composed.context_hash:
+        problem = "its prompt is not the one that was recorded"
+    if problem:
+        raise Blocked(f"{agent.id} was not started: {problem}")
 
 
 def _error(result: ExecutionResult, gates) -> ExecutionError | None:

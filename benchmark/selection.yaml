@@ -1,0 +1,201 @@
+# Curated cases for `forge bench --selection`. They say what a careful engineer would want, not what the
+# selector returns. `needs` is what the agent is matched on. `required` must be sent; `relevant` is everything useful and includes `required`.
+cases:
+  - id: python-api
+    needs: [backend.api]
+    writes: code
+    agent: backend-dev
+    kind: build
+    text: Add POST /invoices and GET /invoices/{id} to the FastAPI service. Reject unknown customers with 422.
+    files: [app/api/invoices.py, app/models.py, app/main.py]
+    stack: [python, fastapi]
+    required: [global.secure-coding, engineering.python-backend, engineering.api-design]
+    relevant: [global.secure-coding, engineering.python-backend, engineering.api-design]
+
+  - id: java-backend
+    needs: [backend.api, backend.integration]
+    writes: code
+    agent: backend-dev
+    kind: build
+    text: Add a REST endpoint that accepts an order and sends it to the warehouse service, with retries.
+    files: [pom.xml, src/main/java/com/shop/order/OrderController.java]
+    stack: [java, maven, spring-boot]
+    required: [global.secure-coding, engineering.api-design]
+    relevant: [global.secure-coding, engineering.api-design]
+
+  - id: react-front-end
+    needs: [frontend.ui, frontend.integration]
+    writes: code
+    agent: frontend-dev
+    kind: build
+    text: Build the invoice list screen and load it from GET /invoices, with paging and an error state.
+    files: [package.json, src/pages/Invoices.tsx, src/api/client.ts]
+    stack: [node, react, typescript]
+    required: [global.secure-coding, engineering.api-design]
+    relevant: [global.secure-coding, engineering.api-design]
+
+  - id: migration-python
+    needs: [database.schema]
+    writes: code
+    agent: database-engineer
+    kind: build
+    text: Add an Alembic migration that gives every user a non-null, unique email. The table has rows already.
+    files: [alembic/versions/0004_add_due_date.py, app/models.py]
+    stack: [python, sql]
+    required: [global.secure-coding, engineering.database-design]
+    relevant: [global.secure-coding, engineering.database-design]
+
+  - id: migration-java
+    needs: [database.schema, database.query]
+    writes: code
+    agent: database-engineer
+    kind: build
+    text: Add a Flyway migration for an order_items table and the repository query that totals one order.
+    files: [pom.xml, src/main/resources/db/migration/V3__orders.sql]
+    stack: [java, maven, spring-boot, sql]
+    required: [global.secure-coding, engineering.database-design]
+    relevant: [global.secure-coding, engineering.database-design]
+
+  - id: cli-library
+    needs: [backend.api]
+    writes: code
+    agent: backend-dev
+    kind: build
+    text: Add an `export --format csv` command to the command-line tool and expose the same function in the library.
+    files: [src/tool/cli.py, src/tool/export.py, pyproject.toml]
+    stack: [python]
+    required: [global.secure-coding, engineering.python-backend]
+    relevant: [global.secure-coding, engineering.python-backend, engineering.api-design]
+
+  - id: test-writing
+    needs: [qa.test_design]
+    writes: tests
+    agent: test-engineer
+    kind: build
+    text: Write tests for the loan renewal rules, including the limit of two renewals and overdue books.
+    files: [tests/test_loans.py, library/loans.py]
+    stack: [python]
+    required: [quality.test-design]
+    relevant: [quality.test-design]
+
+  - id: docs
+    needs: [docs.authoring]
+    writes: docs
+    agent: technical-writer
+    kind: build
+    text: Document the new invoice endpoints in the README, with one example request for each.
+    files: [README.md, app/api/invoices.py]
+    stack: [python, fastapi]
+    required: [documentation.technical-docs]
+    relevant: [documentation.technical-docs]
+
+  - id: planning
+    needs: [requirements.analysis, planning.delivery]
+    writes: null
+    agent: cto
+    kind: plan
+    text: Customers want to pay an invoice in two parts. Plan the work.
+    files: [app/models.py, app/api/invoices.py]
+    stack: [python, fastapi]
+    required: []
+    relevant: []
+
+  - id: design
+    needs: [architecture.design]
+    writes: null
+    agent: architect
+    kind: design
+    text: Design the tables, the endpoints and the error responses for reserving a book that is on loan.
+    files: [app/models.py, app/api/loans.py]
+    stack: [python, fastapi]
+    required: [engineering.api-design]
+    relevant: [engineering.api-design, engineering.database-design]
+
+  - id: triage
+    needs: [qa.failure_analysis]
+    writes: null
+    agent: cto
+    kind: triage
+    text: |
+      The test check failed: test_renew_twice expected 409 and got 500. Find the cause and say who fixes it.
+    files: [tests/test_loans.py, app/api/loans.py]
+    stack: [python, fastapi]
+    required: [global.debugging]
+    relevant: [global.debugging]
+
+  - id: code-fix
+    needs: [backend.api]
+    writes: code
+    agent: backend-dev
+    kind: fix
+    text: Renewing a loan twice returns 500 with an IntegrityError in the log. It should return 409.
+    files: [app/api/loans.py, app/loans.py]
+    stack: [python, fastapi]
+    required: [global.secure-coding, global.debugging, engineering.python-backend]
+    relevant: [global.secure-coding, global.debugging, engineering.python-backend, engineering.api-design]
+
+  - id: test-fix
+    needs: [qa.test_design]
+    writes: tests
+    agent: test-engineer
+    kind: fix
+    text: test_overdue_fee fails only after midnight UTC because it reads the real clock. Repair the test.
+    files: [tests/test_fees.py, library/fees.py]
+    stack: [python]
+    required: [quality.test-design, global.debugging]
+    relevant: [quality.test-design, global.debugging]
+
+  - id: review
+    needs: [review.change, security.review]
+    writes: null
+    agent: code-reviewer
+    kind: review
+    text: Review the change that adds password reset by email.
+    files: [app/api/auth.py, app/tokens.py, tests/test_auth.py]
+    stack: [python, fastapi]
+    required: [quality.code-review]
+    relevant: [quality.code-review, global.secure-coding]
+
+  - id: empty-python-project
+    needs: [backend.api]
+    writes: code
+    agent: backend-dev
+    kind: build
+    text: Start a new Python command-line todo app with add, list and done commands.
+    files: []
+    stack: []
+    required: [global.secure-coding, engineering.python-backend]
+    relevant: [global.secure-coding, engineering.python-backend, engineering.api-design]
+
+  - id: empty-java-project
+    needs: [backend.api]
+    writes: code
+    agent: backend-dev
+    kind: build
+    text: Start a new Spring Boot service in Java with a health endpoint and a POST /notes endpoint.
+    files: []
+    stack: []
+    required: [global.secure-coding, engineering.api-design]
+    relevant: [global.secure-coding, engineering.api-design]
+
+  - id: monorepo-back-end
+    needs: [backend.api]
+    writes: code
+    agent: backend-dev
+    kind: build
+    text: Add a search parameter to GET /products in the backend. The web app will use it later.
+    files: [backend/app/products.py, web/src/api/products.ts]
+    stack: [node, python, react, typescript]
+    required: [global.secure-coding, engineering.python-backend, engineering.api-design]
+    relevant: [global.secure-coding, engineering.python-backend, engineering.api-design]
+
+  - id: monorepo-front-end
+    needs: [frontend.ui]
+    writes: code
+    agent: frontend-dev
+    kind: build
+    text: Make the product cards in the web app line up in a grid and keep them usable from the keyboard.
+    files: [web/src/components/ProductCard.tsx, web/src/styles.css]
+    stack: [node, python, react, typescript]
+    required: [global.secure-coding]
+    relevant: [global.secure-coding]

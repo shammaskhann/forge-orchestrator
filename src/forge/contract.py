@@ -65,6 +65,7 @@ class ContextReference(Contract):
 class SkillReference(Contract):
     name: str
     content_hash: str
+    version: str = ""
 
 
 class OutputContract(Contract):

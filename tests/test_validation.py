@@ -42,7 +42,10 @@ def forge_home(tmp_path, monkeypatch):
 
 
 def add_workflow(db, run_id="r1", status="running"):
-    db.run("INSERT OR IGNORE INTO projects VALUES (1, 'p', 'p', '{}', ?)", now())
+    db.run(
+        "INSERT OR IGNORE INTO projects (id, name, path, config, created_at) VALUES (1, 'p', 'p', '{}', ?)",
+        now(),
+    )
     db.insert(
         "workflow_runs", id=run_id, project_id=1, request="q", stage="build", status=status,
         base_sha="x", config="{}", created_at=now(), updated_at=now(),

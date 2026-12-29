@@ -1,6 +1,10 @@
 ---
-name: technical-docs
+id: documentation.technical-docs
+name: Technical documentation
+version: 1.1.0
 description: Write READMEs, API references and guides.
+tags: [docs, readme]
+capabilities: [docs.authoring]
 ---
 - Start with what the reader can do, then setup, use and reference.
 - Take names, paths, payloads and status codes from the design or code. Never guess one.

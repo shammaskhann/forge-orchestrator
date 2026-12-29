@@ -1,6 +1,10 @@
 ---
-name: api-design
+id: engineering.api-design
+name: API design
+version: 1.1.0
 description: Design or implement HTTP APIs and module interfaces. Use when defining endpoints, payloads or error responses.
+tags: [api, rest, http]
+capabilities: [architecture.design, backend.api, frontend.integration]
 ---
 - Follow the project's existing URL, naming and error-body style before any general rule.
 - Specify every endpoint: method, path, auth, request body, success status and body, and each error status.

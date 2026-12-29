@@ -1,6 +1,7 @@
 """Git worktrees, path rules, commits and merges. Agents never run git themselves."""
 
 import subprocess
+from collections.abc import Sequence
 from fnmatch import fnmatch
 from pathlib import Path
 
@@ -11,7 +12,7 @@ from .process import clean_env
 PROTECTED = [
     ".env", ".env.*", "*/.env", "*/.env.*", "forge.yaml", ".git", ".git/*", ".gitattributes", ".gitmodules",
     ".github/*", ".gitlab-ci.yml", ".circleci/*", "azure-pipelines.yml", "jenkinsfile",
-    ".claude/*", ".opencode/*", ".agents/*", "opencode.json*", ".mcp.json",
+    ".claude/*", ".opencode/*", ".agents/*", "opencode.json*", ".mcp.json", ".forge/*",
 ]  # fmt: skip
 # These decide how work is judged, so agents may not touch them either.
 CHECK_CONFIG = [
@@ -74,13 +75,17 @@ def _marked(path: Path) -> bool:
     return small and path.read_text("utf-8", errors="replace").strip() == DELETE
 
 
-def violations(files: list[str], writes: str, paths: Paths, allow_manifests: bool) -> list[str]:
+def violations(
+    files: list[str], writes: str, paths: Paths, allow_manifests: bool, write_paths: Sequence[str] = ()
+) -> list[str]:
     """Files an agent with this role was not allowed to touch."""
     bad = []
     for f in files:
         name = f.rsplit("/", 1)[-1]
         if _match(f, PROTECTED):
             bad.append(f"{f} (protected)")
+        elif _match(f, paths.protected):
+            bad.append(f"{f} (protected by the project)")
         elif _match(name, CHECK_CONFIG) or (name.lower() == "conftest.py" and writes != "tests"):
             bad.append(f"{f} (configures the checks; report the problem instead)")
         elif _match(name, MANIFESTS) and not (writes == "code" and allow_manifests):
@@ -91,6 +96,8 @@ def violations(files: list[str], writes: str, paths: Paths, allow_manifests: boo
             bad.append(f"{f} (only documentation allowed)")
         elif writes == "code" and _match(f, paths.tests):
             bad.append(f"{f} (tests belong to the test engineer)")
+        elif write_paths and not _match(f, write_paths):
+            bad.append(f"{f} (outside this agent's own paths)")
     return bad
 
 
