@@ -41,7 +41,8 @@ from .permissions import Decision, decide
 log = logging.getLogger(__name__)
 
 MAX_KEY = 200
-_UNSURE = {Code.TIMEOUT, Code.DISCONNECTED, Code.NETWORK}
+# After one of these, a change may or may not have been made.
+_UNSURE = {Code.TIMEOUT, Code.DISCONNECTED, Code.NETWORK, Code.PROVIDER, Code.MALFORMED}
 _FILTERS = {"integration_id", "operation", "run_id", "status", "decision", "actor", "agent_id", "project_id",
             "correlation_id"}  # fmt: skip
 

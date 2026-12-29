@@ -1,0 +1,28 @@
+# Off until you store a token (forge secret set github/token) and switch it on.
+# Merging is in no list, so it cannot be called.
+id: github
+kind: connector
+name: GitHub
+description: Issues, pull requests and check results
+adapter: github
+trust: official
+endpoint: https://api.github.com
+auth_ref: secretref://github/token
+scope:
+  projects: ["*"]
+  agents: ["*"]
+permissions:
+  tools:
+    - repo_get
+    - issue_list
+    - issue_get
+    - issue_comments
+    - pr_list
+    - pr_get
+    - pr_files
+    - checks_list
+    - search_issues
+  approval_required:
+    - comment_create
+    - issue_create
+    - pr_create

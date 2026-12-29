@@ -1,0 +1,12 @@
+# A coding CLI that FORGE starts itself. Which work it gets is decided by routing.profiles in the settings.
+id: opencode
+kind: agent_runtime
+name: OpenCode
+description: Documentation and tests
+adapter: cli
+enabled: true
+trust: reviewed
+receives_code: true
+scope:
+  projects: ["*"]
+  agents: ["*"]

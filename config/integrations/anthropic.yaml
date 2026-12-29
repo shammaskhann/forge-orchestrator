@@ -1,0 +1,9 @@
+# An example. Add the models you want, with their limits and prices, in ~/.forge/integrations/anthropic.yaml.
+id: anthropic
+kind: model_provider
+name: Anthropic API
+adapter: anthropic
+endpoint: https://api.anthropic.com
+auth_ref: secretref://anthropic/key
+receives_code: false
+models: []

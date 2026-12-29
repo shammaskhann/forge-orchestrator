@@ -1,0 +1,12 @@
+# A coding CLI that FORGE starts itself. Which work it gets is decided by routing.profiles in the settings.
+id: antigravity
+kind: agent_runtime
+name: Antigravity
+description: Read-only work and reviews
+adapter: cli
+enabled: true
+trust: reviewed
+receives_code: true
+scope:
+  projects: ["*"]
+  agents: ["*"]

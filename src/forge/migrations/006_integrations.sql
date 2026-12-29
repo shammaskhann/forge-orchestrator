@@ -19,6 +19,7 @@ CREATE TABLE integration_connections (
 CREATE TABLE integration_operations (
   integration_id TEXT NOT NULL REFERENCES integrations(id), name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
   input_schema TEXT NOT NULL, output_schema TEXT, risk TEXT, idempotent INTEGER NOT NULL DEFAULT 0,
+  scopes TEXT NOT NULL DEFAULT '[]', target TEXT NOT NULL DEFAULT '',
   schema_hash TEXT NOT NULL, reviewed_hash TEXT,                          -- the schema_hash the user reviewed
   present INTEGER NOT NULL DEFAULT 1, seen_at TEXT NOT NULL, PRIMARY KEY (integration_id, name)
 );

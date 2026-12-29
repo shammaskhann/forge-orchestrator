@@ -1,0 +1,19 @@
+# The time server among the reference servers of the Model Context Protocol project.
+# Checked 2026-12-30: https://pypi.org/project/mcp-server-time/ names as its repository
+# https://github.com/modelcontextprotocol/servers/tree/main/src/time, and 2026.12.18 is published, not yanked.
+# The server may offer more tools (such as get_time_ago); what is not listed here cannot be called.
+id: time
+kind: mcp_server
+name: Time
+description: The current time, and times converted between zones
+trust: official
+transport: stdio
+command: ["uvx", "mcp-server-time==2026.12.18"]
+scope:
+  projects: ["*"]
+  agents: ["*"]
+permissions:
+  tools: [get_current_time, convert_time]
+  risk:
+    get_current_time: read_only
+    convert_time: read_only

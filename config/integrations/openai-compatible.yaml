@@ -1,0 +1,10 @@
+# An example. Copy it to ~/.forge/integrations/, set the address and add your models with their limits and
+# prices as your service states them. FORGE assumes none.
+id: openai-compatible
+kind: model_provider
+name: OpenAI-compatible API
+adapter: openai_compatible
+# endpoint: https://api.example.com/v1
+auth_ref: secretref://openai-compatible/key
+receives_code: false
+models: []

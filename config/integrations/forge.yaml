@@ -1,0 +1,26 @@
+# FORGE's own repository tools. Listing them here is not all that limits them: they work only inside the
+# task's own worktree, and an agent's write rules (writes, write_paths) still apply to every change.
+id: forge
+kind: native
+name: Repository tools
+description: Read, search, patch and check one task's worktree
+enabled: true
+trust: official
+scope:
+  projects: ["*"]
+  agents: ["*"]
+permissions:
+  tools:
+    - read_file
+    - list_files
+    - search
+    - git_status
+    - git_diff
+    - git_log
+    - dependencies
+    - static_analysis
+    - apply_patch
+    - write_file
+    - run_check
+    - format
+    - lint

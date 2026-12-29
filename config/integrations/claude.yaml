@@ -1,0 +1,12 @@
+# A coding CLI that FORGE starts itself. Which work it gets is decided by routing.profiles in the settings.
+id: claude
+kind: agent_runtime
+name: Claude Code
+description: Planning and code changes
+adapter: cli
+enabled: true
+trust: reviewed
+receives_code: true
+scope:
+  projects: ["*"]
+  agents: ["*"]
