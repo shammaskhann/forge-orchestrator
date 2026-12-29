@@ -309,6 +309,26 @@ class Handoff(Contract):
     next_action: str = ""
 
 
+class TaskCheck(Contract):
+    name: str
+    status: Literal["passed", "failed", "undecided"]
+
+
+class TaskResult(Contract):
+    """What a finished task leaves behind. FORGE writes it from what it saw, not from what the agent says it did."""
+
+    status: Literal["completed", "failed"] = "completed"
+    summary: str = ""
+    artifacts: list[str] = []  # "artifact:<id>", rows of the artifacts table
+    changed_files: list[str] = []
+    validation: list[TaskCheck] = []
+    risks: list[str] = []
+    unresolved_questions: list[str] = []
+    engine: str = ""
+    run_id: str = ""  # the attempt that was accepted
+    correlation_id: str = ""  # the workflow run
+
+
 # ---- validation
 
 

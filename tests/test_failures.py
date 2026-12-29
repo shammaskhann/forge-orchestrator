@@ -69,7 +69,7 @@ def test_malformed_answer_is_retried_with_feedback(env):
     run_id = env.start()
     assert env.drive(run_id) == "waiting"
     assert [r["engine"] for r in env.tries("cto")] == ["claude", "claude", "antigravity"]
-    assert "depends on unknown tasks" in [x for x in env.log() if x["event"] == "start"][1]["prompt"]
+    assert "depends on unknown task" in [x for x in env.log() if x["event"] == "start"][1]["prompt"]
 
 
 def test_no_engine_left_blocks_with_the_reason(env):
@@ -115,7 +115,13 @@ def test_change_to_the_main_checkout_stops_the_run(env):
 def test_merge_conflict_stops_and_keeps_the_patch(env):
     env.settings.max_coding_agents = 2
     env.script(
-        cto=[plan(task("a", "backend-dev"), task("b", "frontend-dev"), task("t", "test-engineer"))],
+        cto=[
+            plan(  # the plan promises different files, but both change the same one
+                task("a", "backend-dev", files=["src/a.py"]),
+                task("b", "frontend-dev", files=["src/b.py"]),
+                task("t", "test-engineer"),
+            )
+        ],
         backend_dev=[{"write": {"src/app.py": "one\n"}, "sleep": 1.5, "text": "x"}],
         frontend_dev=[{"write": {"src/app.py": "two\n"}, "sleep": 1.5, "text": "x"}],
     )

@@ -183,7 +183,7 @@ def test_resume_checks_again_instead_of_repeating_an_impossible_fix(env):
     tries = len(env.tries("backend-dev"))
     env.orc().prepare_resume(run_id)
     assert env.drive(run_id) == "waiting" and len(env.tries("backend-dev")) == tries
-    assert env.db.one("SELECT status FROM tasks WHERE kind = 'fix'")["status"] == "superseded"
+    assert env.db.one("SELECT status FROM tasks WHERE kind = 'fix'")["status"] == "skipped"
 
 
 @pytest.mark.parametrize("tool", ["mvn", "./mvnw"])

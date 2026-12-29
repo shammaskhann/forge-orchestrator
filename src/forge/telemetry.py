@@ -112,6 +112,12 @@ class RunRepository:
         agent_hash: str | None = None,
     ) -> int:
         stamp = now()
+        # Attempts of a task are counted, and each points to the one before it. Steps without a task go by stage.
+        earlier = self.db.all(
+            "SELECT uuid FROM agent_runs WHERE run_id = ? AND task_id IS ? AND (task_id IS NOT NULL OR stage = ?) "
+            "ORDER BY id DESC",
+            workflow_run_id, task_row_id, stage,
+        )  # fmt: skip
         return self.db.insert(
             "agent_runs", run_id=workflow_run_id, task_id=task_row_id, stage=stage, agent=request.agent_id,
             engine=request.engine, model=model, status="running", log_dir=log_dir, started_at=stamp,
@@ -120,7 +126,7 @@ class RunRepository:
             idempotency_key=request.metadata.idempotency_key or None,
             prompt_hash=sha256(request.prompt), context_tokens=context_tokens,
             context_id=context_id, context_hash=context_hash, agent_version=agent_version,
-            agent_hash=agent_hash,
+            agent_hash=agent_hash, attempt=len(earlier) + 1, previous_uuid=earlier[0]["uuid"] if earlier else None,
         )  # fmt: skip
 
     def record(self, event: ExecutionEvent) -> None:

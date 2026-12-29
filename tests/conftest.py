@@ -12,10 +12,10 @@ from forge.engine import Orchestrator, drive
 CHECK = "import pathlib,sys; t=pathlib.Path('src/app.py'); sys.exit(0 if t.exists() and 'GOOD' in t.read_text() else 'app.py is not GOOD')"
 
 
-def task(key, agent, depends_on=()):
+def task(key, agent, depends_on=(), **more):
     return {
         "key": key, "title": key, "description": f"do {key}", "agent": agent,
-        "depends_on": list(depends_on), "acceptance": [],
+        "depends_on": list(depends_on), "acceptance": [], **more,
     }  # fmt: skip
 
 
