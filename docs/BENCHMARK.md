@@ -70,5 +70,26 @@ Never trade correctness for tokens: a cheaper route that accepts fewer tasks is 
 
 ## Results
 
-No results recorded yet. Add them here with the date, the FORGE commit, the engines' models and the
-report's tables.
+### 29 December 2026, commit 0c2c7d2
+
+Default routing. Claude Code 2.1.358 with its default model; OpenCode 1.19.6 with `deepseek-v4.1-flash-free`.
+All 12 tasks were accepted on the first attempt, so there were no repairs or fallbacks. One run is a small sample,
+and tasks this easy do not separate the engines: harder tasks are needed before changing a route.
+
+|  | Tasks | First pass | Final | Retried | Context tokens (est.) | Seconds |
+| --- | --- | --- | --- | --- | --- | --- |
+| all | 12 | 100% | 100% | 0% | 5,888 | 190 |
+| analysis | 3 | 100% | 100% | 0% | 435 | 32 |
+| change | 3 | 100% | 100% | 0% | 3,700 | 46 |
+| debugging | 2 | 100% | 100% | 0% | 941 | 34 |
+| docs | 2 | 100% | 100% | 0% | 152 | 42 |
+| tests | 2 | 100% | 100% | 0% | 660 | 36 |
+| **claude** | 8 | 100% | 100% | 0% | 5,076 | 112 |
+| **opencode** | 4 | 100% | 100% | 0% | 812 | 78 |
+
+The written tests caught all 10 planted mistakes (4 of 4 and 6 of 6).
+
+| Engine | Input | Output | Cached | Attempts without a figure |
+| --- | --- | --- | --- | --- |
+| claude | 74,750 | 10,618 | 182,822 | 0 |
+| opencode | 21,483 | 4,999 | 66,560 | 0 |
