@@ -192,4 +192,4 @@ The full list is in the [guide](docs/GUIDE.md#limits-you-should-know) and the
 
 ## License
 
-No license has been chosen yet. Until there is one, you may read the code here, but there is no general permission to reuse it.
+[MIT](LICENSE). You may use, change and share the code, as long as you keep the license notice.
