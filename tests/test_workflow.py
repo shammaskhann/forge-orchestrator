@@ -188,7 +188,7 @@ def test_resume_checks_again_instead_of_repeating_an_impossible_fix(env):
 
 @pytest.mark.parametrize("tool", ["mvn", "./mvnw"])
 def test_the_projects_own_wrapper_is_used(tmp_path, monkeypatch, tool):
-    monkeypatch.setattr("forge.checks.search_path", lambda: "")
+    monkeypatch.setattr("forge.checks.program", lambda name: None)  # not installed on this PC
     (tmp_path / "mvnw").write_text("#!/bin/sh\nexit 0\n")
     (tmp_path / "mvnw").chmod(0o755)
     (tmp_path / "mvnw.cmd").write_text("@exit /b 0\n")

@@ -4,7 +4,6 @@ import json
 from pathlib import Path
 
 import typer
-from rich.console import Console
 from rich.table import Table
 
 from . import templates
@@ -17,9 +16,8 @@ from .plans import from_yaml, to_yaml
 from .process import is_alive
 from .report import duration, token_text
 from .summary import summary
+from .terminal import out
 from .workspace import git
-
-out = Console(highlight=False)
 
 workflow_app = typer.Typer(no_args_is_help=True, help="One workflow: plan, approve, run and inspect it.")
 task_app = typer.Typer(no_args_is_help=True, help="One task of a workflow.")

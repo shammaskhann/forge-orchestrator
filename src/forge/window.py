@@ -9,6 +9,7 @@ from pathlib import Path
 import psutil
 
 from .config import ROOT
+from .process import program
 
 _BROWSERS = {
     "brave.exe": "BraveSoftware/Brave-Browser/Application/brave.exe",
@@ -56,7 +57,7 @@ def create_shortcut() -> str:
         "FORGE_TARGET": str(target), "FORGE_ROOT": str(ROOT), "FORGE_ICON": str(ROOT / "src/forge/console/forge.ico"),
     }  # fmt: skip
     p = subprocess.run(
-        ["powershell", "-NoProfile", "-Command", _SHORTCUT],
+        [program("powershell") or "powershell", "-NoProfile", "-Command", _SHORTCUT],
         env=env,
         capture_output=True,
         text=True,

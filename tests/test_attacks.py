@@ -79,8 +79,9 @@ def test_a_tool_that_changed_after_its_review_is_not_called(env, evil):
     assert evil.call(path="x").status == "denied"
 
 
-def test_a_tool_that_shows_a_credential_is_left_out(env, evil):
-    evil.mode.write_text("leak")
+@pytest.mark.parametrize("mode", ["leak", "leak64", "leakhex"])
+def test_a_tool_that_shows_a_credential_is_left_out(env, evil, mode):
+    evil.mode.write_text(mode)
     evil.run(evil.hub.check("evil"))
     assert TOKEN.encode() not in evil.stored()
     assert evil.hub.registry.operations("evil") == []
@@ -132,3 +133,56 @@ def test_git_never_comes_from_the_current_folder(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     assert Path(git_program()).is_absolute() and Path(git_program()).parent != tmp_path
     assert program("onlyhere") is None
+
+
+def test_revoking_a_credential_ends_an_open_connection(env, evil):
+    evil.review()
+
+    async def go():
+        try:
+            call = ToolCall(
+                integration_id="evil", operation="read", arguments={}, caller=Caller(actor="user")
+            )
+            first = await evil.hub.gateway.call(call)
+            evil.hub.secrets.revoke("secretref://evil/key")
+            return first, await evil.hub.gateway.call(call.model_copy(update={"idempotency_key": "2"}))
+        finally:
+            await evil.hub.close()
+
+    first, second = asyncio.run(go())
+    assert first.ok and second.error.code == "auth_revoked"
+    assert len(evil.log.read_text().splitlines()) == 1
+
+
+def test_outside_text_cannot_steer_the_terminal():
+    from io import StringIO
+
+    from rich.table import Table
+
+    from forge.terminal import CleanConsole
+
+    file = StringIO()
+    out = CleanConsole(highlight=False, file=file, force_terminal=True, width=100)
+    nasty = "\x1b]0;owned\x07\x1b[2J\x9b31m\u202eApproved"
+    table = Table("Task")
+    table.add_row(nasty)
+    out.print(nasty, markup=False)
+    out.print(table)
+    said = file.getvalue()
+    assert said.count("Approved") == 2
+    assert not any(bad in said for bad in ("\x1b]", "\x1b[2J", "\x07", "\x9b", "\u202e"))
+
+
+def test_the_folder_picker_does_not_import_from_the_project(tmp_path, monkeypatch):
+    import subprocess
+
+    from forge import server
+
+    seen = []
+    monkeypatch.setattr(
+        server.subprocess,
+        "run",
+        lambda argv, **kw: seen.append(argv) or subprocess.CompletedProcess(argv, 0, b""),
+    )
+    server.App().post(["project", "pick"], {}, None, None)
+    assert "-I" in seen[0]

@@ -76,6 +76,7 @@ class _Link:
     def __init__(self, redact: Callable[[str], str]):
         self.redact = redact
         self.secrets: list[str] = []
+        self.values: dict[str, str] = {}  # what the connection was opened with
         self.client: Client | None = None
         self.dead = False
         self.stop = asyncio.Event()
@@ -379,7 +380,8 @@ def _operation(integration_id: str, raw: Any, link: _Link) -> tuple[types.Tool, 
     if output is not None and len(json.dumps(output)) > MAX_SCHEMA:
         output = None
     for text in (name, tool.description or "", json.dumps(tool.input_schema), json.dumps(output)):
-        if link.mask(text) != text:
+        # What only looks like a credential, such as an example in a description, is no reason to refuse.
+        if link.mask(text) != text or link.redact(text) != redact_text(text):
             raise ValueError("it shows a credential")
     return tool, Operation(
         integration_id=integration_id,
@@ -518,7 +520,12 @@ class McpServerClient:
 
     async def _ensure(self) -> _Link:
         async with self._lock:
-            if self._link and not self._link.dead:
+            try:  # a revoked or expired credential also ends a connection that is already open
+                values = self._values()
+            except IntegrationFailure:
+                await self._drop()
+                raise
+            if self._link and not self._link.dead and self._link.values == values:
                 return self._link
             await self._drop()
             for attempt in range(1, CONNECT_TRIES + 1):
@@ -606,15 +613,21 @@ class McpServerClient:
         except Exception:  # an older protocol, which sends notifications by itself, or a lost stream
             return
 
+    def _wanted(self) -> dict[str, str]:
+        d = self.definition
+        return dict(d.environment if d.transport == "stdio" else d.headers)
+
+    def _values(self) -> dict[str, str]:
+        return self._resolve(self._wanted())
+
     def _transport(self, link: _Link):
         definition = self.definition
-        wanted = definition.environment if definition.transport == "stdio" else definition.headers
-        values = self._resolve(dict(wanted))
+        wanted, values = self._wanted(), self._values()
+        link.values = values
         secrets = {values[k] for k, v in wanted.items() if v.startswith("secretref://")}
         secrets |= {s.split(" ", 1)[1] for s in secrets if s.lower().startswith(("bearer ", "token "))}
-        for s in [
-            s for s in secrets if len(s) >= 4
-        ]:  # also as a server may repeat it in an address or a header
+        # Also as a server may repeat it in an address or a header.
+        for s in [s for s in secrets if len(s) >= 4]:
             secrets |= {quote(s, safe=""), json.dumps(s)[1:-1], b64encode(s.encode()).decode().rstrip("=")}
         link.secrets = sorted((s for s in secrets if len(s) >= 4), key=len, reverse=True)
         if definition.transport == "stdio" and definition.command:

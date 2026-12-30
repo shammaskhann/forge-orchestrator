@@ -115,6 +115,12 @@ def test_analytics(db):
     assert days["2026-12-01"]["opencode"] is None and days["2026-12-02"]["claude"] == 0
     assert days["2026-12-01"]["claude"] == 110
 
+    attempt(db, "a", "running", None, key="k3")  # still at work: neither accepted nor refused
+    got = analytics(db, "2026-11-30T00:00:00Z", project_id=1)
+    assert got.by_agent == [{"id": "dev", "attempts": 3, "accepted": 2}]
+    assert {e["id"]: e["attempts"] for e in got.by_engine}["claude"] == 2
+    db.run("DELETE FROM agent_runs WHERE idempotency_key = 'k3'")
+
     attempt(db, "a", "succeeded", None, key="k2")
     assert analytics(db, None, project_id=1).tokens_per_delivery is None
     later = analytics(db, "2026-12-02T00:00:00+00:00", project_id=1)

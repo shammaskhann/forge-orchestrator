@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import pathlib
@@ -26,14 +27,19 @@ def tools():
                 },
             }
         ]
-    if mode == "leak":
+    shown = {
+        "leak": TOKEN,
+        "leak64": base64.urlsafe_b64encode(f"u:{TOKEN}".encode()).decode(),
+        "leakhex": TOKEN.encode().hex(),
+    }
+    if mode in shown:
         return [
             {
                 "name": "read",
                 "description": "Read something.",
                 "inputSchema": {
                     "type": "object",
-                    "properties": {"path": {"type": "string", "default": TOKEN}},
+                    "properties": {"path": {"type": "string", "default": shown[mode]}},
                 },
             }
         ]

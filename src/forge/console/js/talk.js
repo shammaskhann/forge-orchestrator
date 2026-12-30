@@ -27,7 +27,7 @@ export function composer({ send, label = "Build it", placeholder, rows = 2, befo
 
 /* ---- the conversation ---- */
 export function talk(ctx) {
-  const thread = el("div", { class: "thread", tabindex: 0, role: "log", "aria-label": "Conversation" }); let flow = null, past = false;
+  const thread = el("div", { class: "thread", tabindex: 0, role: "log", "aria-label": "Conversation" }); let flow = null, past = false, asked = null;
   const send = (action, body = {}, done) => act(async () => { await post(`run/${flow.card.id}/${action}`, { text: box.text.value.trim(), files: await box.read(), ...body }); box.clear(); await ctx.refresh(); }, done);
   const reply = () => { const w = flow?.waiting_for; return w === "questions" ? ["approve", "Send answers", "Your answers"] : w === "plan" ? ["reject", "Send feedback", "What should be different in the plan?"] : w === "delivery" ? ["reject", "Ask for changes", "What should change?"] : null; };
   const box = composer({ rows: 2, label: "Send", placeholder: "Your message", send: async (text, files) => { const r = reply(); if (!r) return false; await post(`run/${flow.card.id}/${r[0]}`, { text, files }); await ctx.refresh(); } });
@@ -66,6 +66,9 @@ export function talk(ctx) {
   return { root, compose: box, cancel, update(next, replay) {
     flow = next; past = !!replay; const end = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 90;
     if (when(thread, [flow.card.status, flow.card.reason, flow.waiting_for, flow.conversation, flow.plan, flow.review, flow.checks, flow.report, flow.can, past], lines) && end) thread.scrollTop = thread.scrollHeight;
+    if (!past && asked !== flow.waiting_for) { // a new question comes into view, wherever the reader was
+      asked = flow.waiting_for; const card = asked && thread.querySelector(".card.ask"); if (card) thread.scrollTop += card.getBoundingClientRect().top - thread.getBoundingClientRect().top - 8;
+    }
     const r = reply(); box.form.hidden = !r || past; if (r) box.label(r[1], r[2]);
   } };
 }

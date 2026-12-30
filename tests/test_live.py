@@ -178,7 +178,7 @@ def test_a_tool_that_waits_for_the_user(env):
     row = next(r for r in found["security"]["rows"] if r["operation"] == "comment_create")
     assert row["access"]["backend-dev"] == "approval_required"
     patch = next(r for r in found["security"]["rows"] if r["operation"] == "apply_patch")
-    assert patch["access"]["backend-dev"] == "allowed" and patch["access"]["cto"] == "denied"
+    assert set(patch["access"].values()) == {"not_offered"}  # FORGE's own; no agent is given it
     agent = next(a for a in found["agents"] if a["id"] == "backend-dev")
     assert "github/issue_get" in agent["tools"] and "forge/read_file" not in agent["tools"]
     assert found["security"]["secrets"][0]["command"].startswith("forge secret set ")

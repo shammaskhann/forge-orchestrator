@@ -95,6 +95,7 @@ def analytics(db: DB, since: str | datetime | None, project_id: int | None = Non
         *args,
     )
     recent = [a for a in attempts if a["started_at"] >= start]
+    ended = [a for a in recent if a["status"] != "running"]  # one still at work is not a refused one
     pieces: dict[tuple, list] = {}
     for a in attempts:  # all of them, so that a retry inside the window is not taken for a first try
         if a["idempotency_key"]:
@@ -133,14 +134,14 @@ def analytics(db: DB, since: str | datetime | None, project_id: int | None = Non
         finished=len(runs),
         tokens_per_delivery=per_delivery,
         by_day=_by_day(shown),
-        by_engine=_by_engine(db, shown, recent),
+        by_engine=_by_engine(db, shown, ended),
         by_agent=[
             {
                 "id": name,
-                "attempts": sum(a["agent"] == name for a in recent),
-                "accepted": sum(a["agent"] == name and a["status"] == "succeeded" for a in recent),
+                "attempts": sum(a["agent"] == name for a in ended),
+                "accepted": sum(a["agent"] == name and a["status"] == "succeeded" for a in ended),
             }
-            for name in sorted({a["agent"] for a in recent})
+            for name in sorted({a["agent"] for a in ended})
         ],
         by_integration=_by_integration(db, start, project_id),
         lost_seconds=lost,
@@ -216,11 +217,12 @@ def _by_engine(db: DB, records: list[dict], attempts: list) -> list[dict]:
         spent[f"model:{c['id']}"] = None if c["latency_ms"] is None else c["latency_ms"] / 1000
     rows = []
     for source in sorted({r["source"] for r in records}):
+        ended = [r for r in records if r["source"] == source and r["status"] != "running"]
         mine = [r for r in records if r["source"] == source]
         rows.append(
             {
                 "id": source,
-                "attempts": len(mine),
+                "attempts": len(ended),
                 "accepted": sum(r["status"] == "succeeded" for r in mine),
                 "input": _known(r["input_tokens"] for r in mine),
                 "output": _known(r["output_tokens"] for r in mine),

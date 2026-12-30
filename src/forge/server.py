@@ -89,7 +89,7 @@ class App:
             case ["analytics"]:
                 return _plain(live.analytics(orc, max(0, min(int(query.get("days") or 0), 3650))))
             case ["log", attempt]:
-                return live.log(orc, int(attempt))
+                return live.log(orc, int(attempt) if len(attempt) < 16 else 0)
             case ["audit", "export"]:
                 return live.audit_export(orc)
             case ["templates"]:
@@ -108,7 +108,9 @@ class App:
             "project",
             "pick",
         ]:  # outside the lock: the dialog stays open for as long as the user likes
-            p = subprocess.run([sys.executable, "-c", _PICK], capture_output=True, creationflags=_HIDDEN)
+            p = subprocess.run(
+                [sys.executable, "-I", "-c", _PICK], capture_output=True, creationflags=_HIDDEN
+            )
             return {"path": p.stdout.decode("utf-8", "replace").strip()}
         match (
             parts

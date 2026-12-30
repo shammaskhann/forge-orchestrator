@@ -202,6 +202,8 @@ can only narrow.
   from the database. A finished attempt gets nothing.
 - **Risk** is `read_only`, `write_local`, `external_write`, `destructive` or `production`. A server's own claim about its
   tools is never believed; you classify them. The review is bound to a hash of the tool, so a changed tool is off.
+  The hash is compared again right before each call. A revoked or expired key also ends a connection that is already open.
+- **Programs** are taken only from the absolute folders on PATH, never from the current folder, which may be a project.
 - **An approval** covers one call with stored arguments, for a limited time. The agent is told that the owner has been
   asked and goes on without the answer. It is not a standing permission.
 - **The audit row is written first.** If it cannot be written, the call is not made. After a crash in the middle of a call the
@@ -238,7 +240,7 @@ can only narrow.
 | Ask for approval when a gate keeps failing | The run stops as `blocked`; `--more-fixes` is the approval | The same decision with fewer steps |
 | Files outside a task's declared scope fail the diff gate | They are reported to the reviewer | Planners guess file names; roles and protected files stay strict |
 | Skill summaries sent before full text | Skills left out are not mentioned to the agent | It could not open them, so a summary would only cost tokens |
-| LangGraph node or service for tools (milestone 5) | An MCP server for each attempt | Engines already speak MCP; one gateway serves all |
+| How engines reach the tools (milestone 5) | An MCP server for each attempt | Engines already speak MCP; one gateway serves all |
 | A remote agent runtime | Not built | It needs a paid API account. The runtime contract has room for it |
 | Tables for each integration kind | `integrations` and its companions, one row per definition | Files are the definitions; the database keeps state |
 | Agent asks, waits, and gets an approved call's result | The agent goes on; you see the result, a later attempt gets its outcome | An engine session cannot wait hours for you |
@@ -252,9 +254,17 @@ can only narrow.
 | Human correction rate | Not shown | FORGE does not see what you change after a merge |
 | Enter a key in the window | A command that asks for it in a terminal | The page then never holds a secret |
 
-**Tested only against stand-ins on this PC, not against the real service:** both model APIs (they need a key), GitHub with
-a token, GitHub writes, OAuth sign-in and renewal, MCP over HTTP with real certificates, rate limits. **Tested for real:** Claude
-Code using an MCP server and public GitHub through the gateway.
+**Tested only against stand-ins on this PC, not against the real service:** both model APIs (they need a key; a local fake
+model sorted the live request), GitHub with a token, GitHub writes, OAuth sign-in and renewal, MCP over HTTP with real
+certificates, rate limits. **Tested for real** (2026-12-31): FORGE built a small Node app and then edited it. Claude Code and
+OpenCode called the official MCP time server, FORGE's own repository tools and public GitHub through the gateway, and
+Antigravity reviewed. Two tasks at the same time were tested with stand-in engines only.
+
+**Known limits:**
+
+- If an earlier task already did a later task's work, the later one changes no files. FORGE then refuses it and tries again,
+  which costs a few attempts.
+- A tool server that is killed during a call leaves that call as `running` in the log: its outcome is unknown.
 
 ## Adding an engine
 

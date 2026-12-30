@@ -103,6 +103,8 @@ def _forms(value: str) -> tuple[set[str], set[str]]:
     raw = value.encode("utf-8", "surrogatepass")
     for encoded in (quote(raw, safe=""), quote(raw), quote_plus(raw)):
         plain.update((encoded, re.sub("%[0-9A-F]{2}", lambda m: m[0].lower(), encoded)))
+    if len(raw) >= 8:  # shorter ones are found by chance in hashes
+        plain.update((raw.hex(), raw.hex().upper()))
     coded = set()
     # Where the value starts inside a longer text, such as "user:value", changes its base64. These are the
     # characters that depend on the value alone, for each of the three places it can start.

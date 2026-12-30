@@ -17,7 +17,7 @@ import typer
 from rich.table import Table
 from rich.text import Text
 
-from .cli_workflow import out, repo_of, say
+from .cli_workflow import repo_of, say
 from .config import home, load_settings
 from .db import DB
 from .engine import ForgeError
@@ -40,6 +40,7 @@ from .integrations.contract import (
 from .integrations.hub import Integrations
 from .integrations.permissions import effective_risk
 from .integrations.registry import template
+from .terminal import clean, out
 
 
 def _group(help: str) -> typer.Typer:
@@ -66,11 +67,6 @@ _USABLE = (HealthState.HEALTHY, HealthState.DEGRADED)
 
 
 # ---- printing what others wrote
-
-
-def clean(value: object) -> str:
-    """The text without control or other invisible characters; new lines and tabs stay."""
-    return "".join(c for c in str(value) if c.isprintable() or c in "\n\t")
 
 
 def line(value: object, limit: int = 0) -> str:

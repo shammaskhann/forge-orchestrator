@@ -3,7 +3,6 @@
 from pathlib import Path
 
 import typer
-from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
@@ -12,9 +11,8 @@ from .db import DB
 from .definitions import RegistryError, Skill
 from .registry import Registry
 from .registry_store import RegistryStore
+from .terminal import out
 from .workspace import git
-
-out = Console(highlight=False)
 
 agent_app = typer.Typer(no_args_is_help=True, help="The agents: what they may do, and which are on.")
 skill_app = typer.Typer(no_args_is_help=True, help="The skills: what they say, and which are on.")
