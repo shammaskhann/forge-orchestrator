@@ -1,4 +1,4 @@
-# FORGE
+# FORGE guide
 
 FORGE turns one request into a reviewed, tested git branch. It plans the work, gives each part to a specialised AI
 agent, runs the checks itself, gets a separate review, fixes problems, and stops for your approval.
@@ -72,7 +72,7 @@ FORGE uses the project's own wrapper. If a program is missing altogether, the ru
 | `forge engines` | Which engines are ready, what each can do, and which work goes to which |
 | `forge metrics [run]` | Success on the first try, retries, tokens and time for each engine |
 | `forge events <run>` | Every step of every attempt: checks passed or failed, and what FORGE did next |
-| `forge bench` | Compare engines on 12 fixed tasks. Uses your quota; see [the benchmark](docs/BENCHMARK.md) |
+| `forge bench` | Compare engines on 12 fixed tasks. Uses your quota; see [the benchmark](BENCHMARK.md) |
 | `forge clean-logs` | Delete old logs of finished runs |
 | `forge agent list`, `show`, `validate`, `enable`, `disable` | Look after the agents |
 | `forge skill list [words]`, `show`, `validate`, `enable`, `disable` | Look after the skills |
@@ -244,7 +244,7 @@ security skill can only be added to. Keep passwords and keys out of `forge.yaml`
 - FORGE never pushes, and never opens a pull request by itself.
 - One run at a time.
 
-More: [architecture](docs/ARCHITECTURE.md), [engine test results](docs/ENGINES.md).
+More: [architecture](ARCHITECTURE.md), [engine test results](ENGINES.md).
 
 ## Develop
 
