@@ -131,7 +131,8 @@ The 12 engine tasks above were not run again after skill selection was added, so
 
 Measures the orchestrator, not the models. Eleven fixed workflows run on the scripted engine, each with a
 known end state and known files on the branch, in a throwaway `FORGE_HOME` and repository. It costs no
-quota. Repeat it with `uv run python -m forge.bench_workflow` (`--only success,pause`, `--out FILE`).
+quota. Repeat it with `forge bench --workflows`, or `uv run python -m forge.bench_workflow` to pick (`--only success,pause`,
+`--out FILE`).
 
 The KPIs are read from each scenario's database. Several scenarios fail, stop or refuse on purpose, so the
 rates below are a baseline to compare against, not a score: only the completion rate should be 100%.
@@ -193,3 +194,21 @@ Prompt tokens (estimated) of the three-specialist run, against sending the full 
 Estimated tokens per accepted task, prompts and answers: 1,377 sent, 4,940 with full history (3 accepted tasks).
 
 11 scenarios in 83 s.
+
+## Live check of the workflow, 30 December 2026
+
+A reading-list web app (standard-library Python API, SQLite, one page) built through FORGE from an empty project, then
+changed by a second run. Default limits, so one agent at a time.
+
+| | Build | Edit: add a rating |
+| --- | --- | --- |
+| Tasks planned | 4 | 4 |
+| Attempts | 12 | 8 |
+| Fix rounds | 1 (a wrong test, found by the check, sent to the right agent) | 0 |
+| Failed attempts recovered | 1 engine error; 2 interrupted | 1 without any change |
+| Serious review findings | 0 | 0 |
+| Tokens in / out (reported) | 181,370 / 112,538 (2 attempts unknown) | 217,582 / 46,173 |
+
+The build was edited as a file before its approval, paused for the approval of one task, and stopped twice while an
+agent worked: once by killing FORGE only, once because its whole parent program closed. Each time `forge resume` retried
+that task alone. The finished app was then used by hand, and the edited version opened the database of the first one.

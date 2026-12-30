@@ -166,7 +166,7 @@ def _tokens(db: DB, run_id: str, attempts: list) -> dict:
 
 
 def _times(db: DB, run) -> dict:
-    """Seconds in all, waiting for the user or paused, and the rest. The split needs the audit trail."""
+    """Seconds in all, those in which nobody worked (it waited, was paused or FORGE was off), the rest. The split needs the audit trail."""
     events = db.all(
         "SELECT * FROM events WHERE run_id = ? AND type LIKE 'workflow!_%' ESCAPE '!' ORDER BY id", run["id"]
     )
@@ -178,7 +178,10 @@ def _times(db: DB, run) -> dict:
         return {"elapsed": elapsed, "waiting": None, "working": None}
     waiting, state, at = 0, Status.DRAFT, events[0]["at"]
     for e in events[1:]:
-        after = json.loads(e["payload"]).get("after")
+        facts = json.loads(e["payload"])
+        if stopped := facts.get("stopped"):  # FORGE was not running from then until this event
+            waiting += _since(stopped, datetime.fromisoformat(e["at"]))
+        after = facts.get("after")
         if after not in set(Status):
             continue
         if state in IDLE:

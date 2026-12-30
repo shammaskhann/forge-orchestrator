@@ -9,9 +9,10 @@ import json
 import os
 import re
 import secrets
+import time
 from collections.abc import Callable
 from dataclasses import asdict
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 import psutil
@@ -47,14 +48,14 @@ from .models import (
     plan_model,
 )
 from .plans import WORK, build_graph, follow_up, plan_problems
-from .process import is_alive, kill_tree
+from .process import is_alive, kill_leftovers, kill_tree
 from .projects import project_stack, with_usual_tests
 from .registry import Registry, RegistryError
 from .registry_store import RegistryStore
 from .router import Router
 from .scheduler import Candidate, Limits, MemoryGate, ResourceGuard, run_graph
 from .select import pick_agent, select_skills
-from .state import LeaseLost, StateService
+from .state import IllegalTransition, LeaseLost, StateService
 from .steps import Done, Steps
 from .workspace import GitError, MergeConflict, Workspace, git, head
 
@@ -213,6 +214,17 @@ class Orchestrator:
             raise ForgeError(f"run {run_id} asks about task {key}; name it with --task {key}")
         return asked
 
+    def _decide(self, asked, status: ApprovalStatus, comment: str):
+        """Record the answer. Returns the run as it is now, which may have changed since the user looked."""
+        run = self.row(asked["run_id"])
+        if run["cancel_requested"]:
+            raise ForgeError(f"run {run['id']} is being cancelled")
+        try:
+            self.state.decide(asked["id"], status, comment)
+        except IllegalTransition as e:
+            raise ForgeError(f"run {asked['run_id']} was answered from somewhere else just now") from e
+        return run
+
     def approve(
         self,
         run_id: str,
@@ -223,17 +235,17 @@ class Orchestrator:
         start: bool = True,
     ) -> bool:
         """Apply an approval. Returns True if the workflow should continue."""
-        run, asked = self.row(run_id), self._asked(run_id, task)
+        asked = self._asked(run_id, task)
         kind = asked["kind"]
         if kind == "questions" and not comment:
             raise ForgeError('the plan has open questions; answer them with --answer "..."')
         if merge and kind != "delivery":
             raise ForgeError("--merge only applies to the final delivery")
-        if merge:
-            self.workspace(run).merge_to_base(self.config(run).base_branch)
-        notes = {"notes": run["notes"] + (f"\n{comment}" if comment else "")}
         with self.db.tx():
-            self.state.decide(asked["id"], ApprovalStatus.APPROVED, comment)
+            run = self._decide(asked, ApprovalStatus.APPROVED, comment)
+            notes = {"notes": run["notes"] + (f"\n{comment}" if comment else "")}
+            if merge:  # only once the answer is ours; if it fails, the question stays open
+                self.workspace(run).merge_to_base(self.config(run).base_branch)
             if kind == "task":
                 self.state.task(
                     asked["task_id"], TaskStatus.READY, expect=TaskStatus.WAITING_APPROVAL, actor="user"
@@ -257,9 +269,9 @@ class Orchestrator:
 
     def reject(self, run_id: str, reason: str, task: str | None = None) -> bool:
         """Refuse what was asked. Returns True if the workflow should continue."""
-        run, asked = self.row(run_id), self._asked(run_id, task)
+        asked = self._asked(run_id, task)
         with self.db.tx():
-            self.state.decide(asked["id"], ApprovalStatus.REJECTED, reason)
+            run = self._decide(asked, ApprovalStatus.REJECTED, reason)
             state = {}
             if asked["kind"] == "task":
                 self._refuse(asked["task_id"], reason)
@@ -285,24 +297,26 @@ class Orchestrator:
 
     def pause(self, run_id: str) -> str:
         """Start nothing more. Work in progress is allowed to finish, so none of it is lost."""
-        run = self.row(run_id)
-        if run["status"] != Status.RUNNING:
-            raise ForgeError(f"run {run_id} is {run['status']}, so there is nothing to pause")
-        self.db.update("workflow_runs", run_id, pause_requested=1)
-        if self._working(run):
-            self.state.event(run_id, "pause_requested", actor="user")
-            return "pausing; tasks that are running will finish first"
+        with self.db.tx():
+            run = self.row(run_id)
+            if run["status"] != Status.RUNNING:
+                raise ForgeError(f"run {run_id} is {run['status']}, so there is nothing to pause")
+            if self._working(run):
+                self.db.update("workflow_runs", run_id, pause_requested=1)
+                self.state.event(run_id, "pause_requested", actor="user")
+                return "pausing; tasks that are running will finish first"
         self._recover(run)
         self.state.workflow(run_id, Status.PAUSED, reason=PAUSED, actor="user", pause_requested=0)
         return "paused"
 
     def cancel(self, run_id: str) -> str:
-        run = self.row(run_id)
-        if run["status"] in (Status.DELIVERED, Status.CANCELLED):
-            raise ForgeError(f"run {run_id} is already {run['status']}")
-        self.db.update("workflow_runs", run_id, cancel_requested=1)
-        if self._working(run):
-            return "cancel requested; the running agent is being stopped"
+        with self.db.tx():
+            run = self.row(run_id)
+            if run["status"] in (Status.DELIVERED, Status.CANCELLED):
+                raise ForgeError(f"run {run_id} is already {run['status']}")
+            if self._working(run):
+                self.db.update("workflow_runs", run_id, cancel_requested=1)
+                return "cancel requested; the running agent is being stopped"
         self._recover(run)
         self._finish_cancel(run)
         return "cancelled"
@@ -526,7 +540,10 @@ class Orchestrator:
             raise ForgeError(f"stopped, because the work was taken over: {e}") from e
         except (Blocked, GitError) as e:
             self._recover(self.row(run_id))
-            self._block(run_id, str(e))
+            if self._cancelled(run_id):
+                self._finish_cancel(self.row(run_id))
+            else:
+                self._block(run_id, str(e))
         except Exception as e:
             if self.row(run_id)["status"] == Status.RUNNING:
                 why = f"FORGE hit an error: {type(e).__name__}: {e}"
@@ -562,9 +579,12 @@ class Orchestrator:
         )  # fmt: skip
 
     def _released(self, run_id: str) -> bool:
-        """Let go of a run that needs the user. In one step, so an answer given just now is not left unread."""
+        """Let go of a run that needs the user, unless an answer or a cancel came in just now."""
         with self.db.tx():
-            if self.row(run_id)["status"] == Status.RUNNING:
+            run = self.row(run_id)
+            if run["status"] == Status.RUNNING or (
+                run["cancel_requested"] and run["status"] != Status.CANCELLED
+            ):
                 return False
             self._release(run_id)
         return True
@@ -575,7 +595,9 @@ class Orchestrator:
         Only called when no other process works on the run. A live lease of another process is an error.
         """
         run_id, ws = run["id"], self.workspace(run)
-        left = [t for t in self.graphs.tasks(run_id) if t["status"] in TASK_LIVE]
+        rows = self.graphs.tasks(run_id)
+        left = [t for t in rows if t["status"] in TASK_LIVE]
+        stopped = self._stopped_at(run_id)
         for t in left:
             if t["status"] in TASK_LEASED:
                 self.state.recover_lease(t["id"])
@@ -584,23 +606,58 @@ class Orchestrator:
                 kill_tree(r["pid"], r["pid_started"])
             self.db.update(
                 "agent_runs", r["id"], status="interrupted", state="cancelled", error_kind="cancelled",
-                error="FORGE stopped while this was running", ended_at=now(),
+                error="FORGE stopped while this was running", ended_at=stopped or now(),
             )  # fmt: skip
             self.state.event(
                 run_id, "attempt_interrupted", task_id=r["task_id"], run_uuid=r["uuid"], agent=r["agent"]
             )
+        kill_leftovers(self.run_dir(run_id))  # checks have no row of their own
+        for t in rows:
+            if t["kind"] in WORK and t["status"] == TaskStatus.SUCCEEDED and ws.task_dir(t["key"]).exists():
+                ws.drop_task(t["key"])
         for t in left:
             if t["kind"] in WORK and t["status"] in TASK_LEASED:
                 ws.ensure_main(run["base_sha"])
-                if ws.committed(t["key"], t["base_sha"]):
-                    ws.merge_task(t["key"])  # a no-op if it was merged already
+                if not ws.committed(t["key"], t["base_sha"]):
+                    self.save_partial(run_id, ws, t, "interrupted")
+                elif self._merge_recovered(run_id, ws, t):
                     self._accept_recovered(run, t)
                     ws.drop_task(t["key"])
                     self.note(run_id, "recover", f"kept finished task {t['key']}")
                     continue
-                self.save_partial(run_id, ws, t, "interrupted")
+            self.db.run(  # its answer was lost with FORGE, so the attempt did not succeed after all
+                """UPDATE agent_runs SET status = 'interrupted', error = 'FORGE stopped before using its result'
+                   WHERE status = 'succeeded' AND uuid = (SELECT run_uuid FROM task_leases WHERE task_id = ?)""",
+                t["id"],
+            )
             self.state.task(t["id"], TaskStatus.PENDING, reason="interrupted")
             self.note(run_id, "recover", f"task {t['key']} was interrupted and will be retried")
+
+    def _stopped_at(self, run_id: str) -> str | None:
+        """When a FORGE that died last showed a sign of life, so the time since does not count as work."""
+        last = self.db.one(
+            "SELECT MAX(expires_at) AS at FROM task_leases WHERE task_id IN (SELECT id FROM tasks WHERE run_id = ?)",
+            run_id,
+        )["at"]
+        if last is None or time.time() < last:  # it stopped a moment ago
+            return None
+        at = datetime.fromtimestamp(last - self.settings.lease_seconds, UTC).isoformat(timespec="seconds")
+        self.state.event(run_id, "workflow_interrupted", stopped=at)
+        return at
+
+    def _merge_recovered(self, run_id: str, ws: Workspace, task) -> bool:
+        try:
+            ws.merge_task(task["key"])  # a no-op if it was merged already
+            return True
+        except MergeConflict:
+            self._drop_conflict(run_id, ws, task, task["base_sha"])
+            return False
+
+    def _drop_conflict(self, run_id: str, ws: Workspace, task, base: str) -> None:
+        """Keep work that does not fit the branch as a patch, for the next attempt starts afresh."""
+        patch = git(ws.repo, "diff", "--binary", base, ws.task_branch(task["key"]))
+        self.artifact(run_id, "conflict", f"{task['key']}-conflict.patch", patch, task)
+        ws.drop_task(task["key"])
 
     def _accept_recovered(self, run, task) -> None:
         """Work that was committed had passed its gates; only the last note about it is missing."""
@@ -718,9 +775,8 @@ class Orchestrator:
         except (Blocked, MergeConflict) as e:
             if isinstance(e, MergeConflict):
                 base = self.db.one("SELECT base_sha FROM tasks WHERE id = ?", task_id)["base_sha"]
-                patch = git(ws.repo, "diff", "--binary", base, ws.task_branch(task["key"]))
-                self.artifact(run_id, "conflict", f"{task['key']}-conflict.patch", patch, task)
-            if task["kind"] in WORK:
+                self._drop_conflict(run_id, ws, task, base)
+            elif task["kind"] in WORK:
                 ws.drop_task(task["key"])
             failure = getattr(e, "failure", "merge_conflict")
             self.state.task(task_id, TaskStatus.FAILED, reason=str(e), failure=str(failure), summary=str(e))

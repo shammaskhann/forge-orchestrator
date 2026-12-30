@@ -177,10 +177,10 @@ def _show_totals(data: dict) -> None:
         say(f"\nProgress: {done['finished']} of {done['total']} tasks finished ({states})")
     say(f"Graph version: {data['graph_version'] or 'none yet'}")
     say(
-        f"Time: {duration(times['elapsed'])} in all, {duration(times['waiting'])} waiting for you or paused, "
+        f"Time: {duration(times['elapsed'])} in all, {duration(times['waiting'])} waiting for you, paused or stopped, "
         f"{duration(times['working'])} working"
     )
-    silent = f". {tokens['silent']} attempts reported nothing" if tokens["silent"] else ""
+    silent = f". Attempts that reported nothing: {tokens['silent']}" if tokens["silent"] else ""
     say(f"Tokens: in {token_text(tokens['input'])}, out {token_text(tokens['output'])}{silent}")
 
 

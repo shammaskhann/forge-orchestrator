@@ -91,7 +91,7 @@ FORGE uses the project's own wrapper. If a program is missing altogether, the ru
 | `forge workflow status <run>` | Progress, what is stuck and why, open approvals, tokens. `--json` for scripts |
 | `forge workflow inspect <run>`, `events <run>` | Every task and version of the plan; the full record of what happened |
 | `forge workflow pause <run>`, `resume <run>` | Let running tasks finish, then stop; carry on |
-| `forge workflow approve <run>`, `reject <run>` | Decide what the run asks. `--task <key>` if it asks several things |
+| `forge workflow approve <run>`, `reject <run>` | Decide what the run asks. A question about one task needs `--task <key>` |
 | `forge task retry <run>/<task>` | Try a failed task again, or be asked again about one you refused |
 
 In a plan file you can give a task `approval: "why"` to be asked before it starts, `optional: true` if the work can be

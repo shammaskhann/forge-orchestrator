@@ -7,13 +7,12 @@ import time
 
 import psutil
 import pytest
-from conftest import GOOD, TESTS, TRIAGE, finding, plan, task
+from conftest import GOOD, TRIAGE, finding, plan, task
 from test_failures import wait_for
 
 from forge.engine import ForgeError
 from forge.execution import ExecutionService
 from forge.state import IllegalTransition
-from forge.workspace import Workspace
 
 BAD = {"write": {"src/app.py": "bad\n"}, "text": "x"}
 FAIL = {"error": "boom"}
@@ -141,7 +140,7 @@ def die_at(env, run_id, code):
 
 
 def crash_and_finish(env, boundary):
-    script = {}
+    script = {"cto": [plan(task("api", "backend-dev"), task("t", "test-engineer"))]}
     if "tx" in boundary and ("triage" in boundary or "fix" in boundary):
         script = {"cto": [plan(task("api", "backend-dev"), task("t", "test-engineer")), TRIAGE],
                   "backend_dev": [BAD, GOOD]}  # fmt: skip
@@ -152,7 +151,7 @@ def crash_and_finish(env, boundary):
     status = resume(env, run_id)
     if (asked := env.orc().pending(run_id)) and asked["kind"] == "task":
         assert not env.tries("backend-dev")
-        status = env.approve(run_id)
+        status = env.approve(run_id, task="api")
     assert status == "waiting", env.said
     assert env.orc().pending(run_id)["kind"] == "delivery"
     assert len(env.db.all("SELECT * FROM approvals WHERE status = 'pending'")) == 1
@@ -170,29 +169,17 @@ def test_death_at_any_boundary_accepts_each_piece_of_work_once(env, boundary):
     assert env.branch_file(run_id, "src/app.py") == "GOOD\n"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="engine.py:719 drop_task runs after the commit of SUCCEEDED, and nothing drops it again",
-)
 def test_death_after_the_final_transaction_leaks_no_worktree(env):
     run_id = crash_and_finish(env, "before-drop")
     assert env.approve(run_id) == "delivered"
     assert_no_worktrees(env, run_id)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="engine.py:579 an attempt whose work was thrown away and redone stays 'succeeded'",
-)
 def test_discarded_attempt_is_not_counted_as_accepted(env):
     crash_and_finish(env, "after-gates")
     assert [r["status"] for r in env.tries("backend-dev")].count("succeeded") == 1
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="engine.py:582/523 a MergeConflict in _recover escapes drive; the run can't resume or be cancelled",
-)
 def test_death_around_a_merge_conflict_can_still_be_left(env):
     env.settings.max_coding_agents = 2
     run_id = approved(
@@ -234,10 +221,6 @@ def test_merge_conflict_then_resume_redoes_only_the_loser(env):
 # ---- real kills
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="engine.py:568 _recover stops only agent processes; a check left by a dead FORGE keeps running",
-)
 def test_killed_during_a_check_leaves_no_check_running(env):
     mark, once = f"forge-inj-{time.time_ns()}", env.repo.parent / "slept"
     check = (
@@ -356,10 +339,6 @@ def test_decisions_cannot_be_repeated_and_a_second_driver_is_refused(env):
     assert_clean(env)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="engine.py:229-233 approve/reject check 'pending' late: the loser gets IllegalTransition (a traceback)",
-)
 def test_the_loser_of_two_approvals_gets_a_plain_error(env):
     run_id = env.start()
     env.drive(run_id)
@@ -380,29 +359,99 @@ def test_the_loser_of_two_approvals_gets_a_plain_error(env):
         pass
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="engine.py:230 --merge merges before the approval is claimed; a concurrent reject still gets merged",
-)
-def test_a_delivery_rejected_meanwhile_is_not_merged(env, monkeypatch):
+def test_a_delivery_rejected_meanwhile_is_not_merged(env):
     run_id, _ = env.to_delivery()
-    merge = Workspace.merge_to_base
+    orc = env.orc()
+    asked = orc._asked
 
-    def rejected_first(ws, base):
+    def then_rejected(*a):
+        found = asked(*a)
         env.orc().reject(run_id, "no")
-        merge(ws, base)
+        return found
 
-    monkeypatch.setattr(Workspace, "merge_to_base", rejected_first)
+    orc._asked = then_rejected
     before = env.git("rev-parse", "main")
-    with pytest.raises((ForgeError, IllegalTransition)):
-        env.orc().approve(run_id, merge=True)
+    with pytest.raises(ForgeError):
+        orc.approve(run_id, merge=True)
     assert env.git("rev-parse", "main") == before
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="engine.py:907-919 no cancel check after the planner answers: the accepted cancel is dropped",
-)
+@pytest.mark.parametrize("answer", ["approve", "reject"])
+def test_an_answer_that_overlaps_the_run_starting_to_wait_is_not_stranded(env, answer):
+    """The run is still `running` when the answer reads it, and waiting by the time it is written."""
+    run_id = approved(env, cto=[risky()])
+    env.drive(run_id)  # this asks about the task
+    env.db.run("UPDATE workflow_runs SET status = 'running'")  # as while other work still goes on
+    orc = env.orc()
+    asked = orc._asked
+
+    def then_the_driver_stops(*a):
+        found = asked(*a)
+        assert env.drive(run_id) == "waiting"
+        return found
+
+    orc._asked = then_the_driver_stops
+    args = (run_id,) if answer == "approve" else (run_id, "no")
+    getattr(orc, answer)(*args, task="api")
+    assert env.run(run_id)["status"] == "running"
+
+
+def test_an_answer_given_as_forge_exits_is_picked_up(env):
+    run_id = approved(env, cto=[risky()])
+    orc = env.orc()
+    settle = orc._settle
+
+    def then_answer(r):
+        settle(r)
+        if (q := orc.pending(r)) and q["kind"] == "task":
+            assert not env.orc().approve(r, task="api")  # FORGE is still there, so no second driver
+
+    orc._settle = then_answer
+    assert asyncio.run(orc.drive(run_id)) == "waiting"
+    assert env.orc().pending(run_id)["kind"] == "delivery" and len(env.tries("backend-dev")) == 1
+    assert_clean(env)
+
+
+def test_a_delivery_accepted_just_after_a_cancel_request_does_not_crash(env):
+    run_id = approved(env)
+    orc = env.orc()
+    settle = orc._settle
+
+    def cancel_then_accept(r):
+        settle(r)
+        env.orc().cancel(r)  # FORGE is still there, so this only asks it to stop
+        with pytest.raises(ForgeError, match="being cancelled"):
+            env.orc().approve(r)
+
+    orc._settle = cancel_then_accept
+    assert asyncio.run(orc.drive(run_id)) == "cancelled"
+
+
+@pytest.mark.parametrize("then", ["resume", "cancel"])
+def test_pause_twice_during_planning(env, then):
+    run_id = env.start()
+    orc = env.orc()
+    propose = orc._propose
+
+    def pause_first(*a):
+        env.orc().pause(run_id)
+        env.orc().pause(run_id)
+        propose(*a)
+
+    orc._propose = pause_first
+    assert asyncio.run(orc.drive(run_id)) == "waiting"  # the plan question comes first
+    env.orc().approve(run_id)
+    env.orc().pause(run_id)  # no process is on it, so it pauses at once
+    assert env.run(run_id)["status"] == "paused" and env.drive(run_id) == "paused"
+    assert not env.tries("backend-dev")
+    if then == "cancel":
+        env.orc().cancel(run_id)
+        assert env.run(run_id)["status"] == "cancelled"
+    else:
+        assert resume(env, run_id) == "waiting"
+    assert_clean(env)
+
+
 def test_cancel_accepted_while_planning_is_honoured(env):
     run_id = env.start()
     orc = env.orc()
@@ -458,20 +507,7 @@ def test_pause_twice_during_a_check_then_resume(env):
     assert_clean(env)
 
 
-@pytest.mark.parametrize(
-    "change",
-    [
-        pytest.param(False, id="lease-respected"),
-        pytest.param(
-            True,
-            id="nothing-changed",
-            marks=pytest.mark.xfail(
-                strict=True,
-                reason="engine.py:288,300 pause/cancel set their flag before _recover refuses the live lease",
-            ),
-        ),
-    ],
-)
+@pytest.mark.parametrize("change", [False, True], ids=["lease-respected", "nothing-changed"])
 def test_live_lease_of_another_process(env, change):
     run_id = approved(env)
     env.orc().state.workflow(run_id, "paused")
@@ -553,14 +589,16 @@ def test_no_path_starts_a_task_before_the_user_says_yes(env):
     env.orc().pause(run_id)
     assert resume(env, run_id) == "waiting"
     assert not env.tries("backend-dev")
-    env.orc().reject(run_id, "no")
+    env.orc().reject(run_id, "no", task="api")
     assert env.drive(run_id) == "blocked"
     for _ in range(2):
         assert resume(env, run_id) == "blocked"
     assert not env.tries("backend-dev")
     env.orc().retry_task(run_id, "api")
     assert env.drive(run_id) == "waiting" and not env.tries("backend-dev")
-    assert env.approve(run_id) == "waiting" and len(env.tries("backend-dev")) == 1
+    with pytest.raises(ForgeError, match="--task api"):
+        env.orc().approve(run_id)
+    assert env.approve(run_id, task="api") == "waiting" and len(env.tries("backend-dev")) == 1
 
 
 @pytest.mark.parametrize("order", [("api", "db"), ("db", "api")])
@@ -586,7 +624,9 @@ def test_two_open_questions_are_answered_by_task(env, order):
 def test_fix_budget_and_more_fixes_keep_old_versions_unchanged(env):
     env.settings.max_fix_rounds = 1
     run_id = approved(
-        env, cto=[plan(task("api", "backend-dev"), task("t", "test-engineer")), TRIAGE], backend_dev=[BAD]
+        env,
+        cto=[plan(task("api", "backend-dev"), task("t", "test-engineer")), TRIAGE],
+        backend_dev=[BAD, {"write": {"src/app.py": "still bad\n"}, "text": "x"}],
     )
     assert env.drive(run_id) == "blocked" and env.run(run_id)["fix_round"] == 1
     old = revisions(env)
@@ -615,6 +655,18 @@ def test_a_delivery_rejected_twice_with_an_optional_task_failing(env):
         assert env.drive(run_id) == "waiting", env.said
         assert commits(env, run_id, f"fix-{n}") == 1 and env.run(run_id)["fix_round"] == 1
     assert revisions(env)[: len(old)] == old
+    assert_clean(env)
+
+
+def test_a_check_fix_round_with_a_failed_optional_task(env):
+    extra = task("page", "frontend-dev", optional=True, files=["src/page.js"])
+    run_id = approved(
+        env, cto=[plan(task("api", "backend-dev"), extra, task("t", "test-engineer", ["page"])), TRIAGE],
+        backend_dev=[BAD, GOOD], frontend_dev=[FAIL],
+    )  # fmt: skip
+    assert env.drive(run_id) == "waiting", env.said
+    assert tasks(env, run_id)["page"]["status"] == "failed" and commits(env, run_id, "fix-1") == 1
+    assert len(env.tries("frontend-dev")) == 2 and commits(env, run_id, "page") == 0
     assert_clean(env)
 
 
@@ -673,7 +725,9 @@ def test_old_run_that_died_with_a_running_task_and_no_lease(env):
         "UPDATE tasks SET status = 'pending' WHERE key = 't'",
     ):
         env.db.run(sql)
-    env.db.run("UPDATE workflow_runs SET design = ?", '{"overview":"o","files":[],"interfaces":"i","decisions":[]}')
+    env.db.run(
+        "UPDATE workflow_runs SET design = ?", '{"overview":"o","files":[],"interfaces":"i","decisions":[]}'
+    )
     assert resume(env, run_id) == "waiting", env.said
     assert [commits(env, run_id, k) for k in ("api", "t")] == [1, 1]
     assert_clean(env)

@@ -1,12 +1,15 @@
 """Whole workflows on the scripted engine: the graph, approvals, pause, recovery and what is kept."""
 
 import json
+import time
+from datetime import UTC, datetime
 
 import pytest
 from conftest import DESIGN, GOOD, TESTS, TRIAGE, plan, task
 
 from forge.engine import ForgeError, Orchestrator
 from forge.models import Status, TaskStatus
+from forge.summary import summary
 
 DOCS = {"write": {"README.md": "docs\n"}, "text": "docs"}
 SLOW = {"sleep": 1.5}
@@ -316,3 +319,24 @@ def test_what_cannot_be_done_is_refused(env):
         with pytest.raises(ForgeError):
             wrong()
     assert env.run(run_id)["status"] == "waiting"
+
+
+def test_time_with_forge_off_does_not_count_as_work(env):
+    run_id = env.start()
+    env.drive(run_id)
+    env.orc().approve(run_id)
+    api = tasks(env, run_id)["api"]["id"]
+    gone = time.time() - 7200  # FORGE died two hours ago, in the middle of this task
+    env.db.run("UPDATE tasks SET status = 'running' WHERE id = ?", api)
+    env.db.run("INSERT INTO task_leases VALUES (?, 'old', '0:0', ?, ?)", api, gone, gone)
+    env.db.run(
+        """INSERT INTO agent_runs (run_id, task_id, stage, agent, engine, status, log_dir, uuid, started_at)
+           VALUES (?, ?, 'build', 'backend-dev', 'claude', 'running', '', 'old', ?)""",
+        run_id, api, datetime.fromtimestamp(gone - 60, UTC).isoformat(timespec="seconds"),
+    )  # fmt: skip
+    env.db.run("UPDATE workflow_runs SET created_at = ?", datetime.fromtimestamp(gone - 90, UTC).isoformat())
+    env.orc().prepare_resume(run_id)
+    assert env.drive(run_id) == "waiting"
+    assert env.tries("backend-dev")[0]["ended_at"] < datetime.now(UTC).isoformat()[:13]
+    times = summary(env.db, run_id)["times"]
+    assert times["elapsed"] > 7200 and times["working"] < 600

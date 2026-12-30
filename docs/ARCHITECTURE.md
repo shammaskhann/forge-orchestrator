@@ -157,7 +157,7 @@ counts from the next prompt.
 
 ## After a crash
 
-`forge resume` stops any agent left running, merges work that was already committed, saves the interrupted
+`forge resume` stops any agent or check left running, merges work that was already committed, saves the interrupted
 attempt as a patch, marks it `interrupted` and retries that task only.
 
 Runs from before milestone 4 have no graph. When you continue one, FORGE builds it with the finished steps marked as done.

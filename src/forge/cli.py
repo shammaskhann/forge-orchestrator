@@ -41,6 +41,7 @@ from .projects import check, project_stack, register
 from .registry import Registry, RegistryError, load_agents
 from .report import GATES, duration, next_step, token_text
 from .router import Router
+from .state import IllegalTransition
 from .telemetry import RunRepository
 from .workspace import GitError, git
 
@@ -452,7 +453,7 @@ def work(run_id: str):
 def main() -> None:
     try:
         app()
-    except (ForgeError, GitError, RegistryError, ValidationError, FileNotFoundError) as e:
+    except (ForgeError, IllegalTransition, GitError, RegistryError, ValidationError, FileNotFoundError) as e:
         say(f"error: {e}")
         sys.exit(1)
 

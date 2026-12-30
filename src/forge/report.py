@@ -150,7 +150,7 @@ def final_markdown(db: DB, run, ws: Workspace, checks: list[CheckResult]) -> str
         ),
         f"## Cost and time\n- Tokens in: {token_text(tokens['input'])}; out: {token_text(tokens['output'])}; "
         f"cached: {token_text(tokens['cached'])}{silent}\n"
-        f"- Time: {duration(times['elapsed'])} in all, {duration(times['waiting'])} waiting for you or paused, "
+        f"- Time: {duration(times['elapsed'])} in all, {duration(times['waiting'])} waiting for you, paused or stopped, "
         f"{duration(times['working'])} working",
         f"## Changes\n```\n{ws.diff(run['base_sha'], '--stat').strip()}\n```",
         "## Limits\nTests run on this PC with your user rights. Agents could not run code; only the checks above did.",

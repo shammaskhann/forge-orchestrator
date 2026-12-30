@@ -140,6 +140,17 @@ def _tail(path: Path, limit: int) -> str:
     return data.decode("utf-8", errors="replace").replace("\r\n", "\n")
 
 
+def kill_leftovers(folder: Path) -> None:
+    """Stop what a FORGE that died left running. Their folders still hold the mark each process has."""
+    for mark in folder.rglob("*.pid"):
+        try:
+            pid, started = mark.read_text().split()
+            kill_tree(int(pid), float(started))
+        except ValueError:  # FORGE died while writing it
+            pass
+        mark.unlink(missing_ok=True)
+
+
 async def run_process(
     argv: list[str],
     cwd: Path,
@@ -162,6 +173,7 @@ async def run_process(
     log_dir.mkdir(parents=True, exist_ok=True)
     files = {k: log_dir / f"{name}.{k}" for k in ("in", "out", "err")}
     files["in"].write_text(stdin, "utf-8", newline="\n")
+    mark = log_dir / f"{name}.pid"
     began = time.monotonic()
     timed_out = was_cancelled = False
     peak, ended = 0, None
@@ -178,6 +190,7 @@ async def run_process(
                 started = psutil.Process(child.pid).create_time()
             except psutil.Error:
                 started = time.time()  # already gone; it was spawned a moment ago
+            mark.write_text(f"{child.pid} {started}")
             on_start(child.pid, started)
             next_sample, size, grew = 0.0, 0, began
             while child.poll() is None:
@@ -205,6 +218,7 @@ async def run_process(
                     kill_tree(pid, created)
             _end_job(job)
             child.wait()
+            mark.unlink(missing_ok=True)
     out, err = _tail(files["out"], STDOUT_KEPT), _tail(files["err"], STDERR_KEPT)
     if ended == OUTPUT_LIMIT:
         err += f"\nforge: stopped, the process wrote more than {max_log_bytes // 2**20} MB of output"
