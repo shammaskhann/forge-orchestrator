@@ -97,7 +97,8 @@ def test_migrates_a_version_3_database_without_losing_rows(tmp_path):
     )
     old.close()
     db = DB(path)
-    assert db.one("PRAGMA user_version")[0] == 4
+    newest = max(int(f.name[:3]) for f in (Path(forge.db.__file__).parent / "migrations").glob("*.sql"))
+    assert db.one("PRAGMA user_version")[0] == newest
     for table in ("projects", "workflow_runs", "tasks", "agent_runs"):
         assert db.one(f"SELECT COUNT(*) FROM {table}")[0] == 1
     assert db.one("SELECT capabilities FROM tasks")[0] == "[]"

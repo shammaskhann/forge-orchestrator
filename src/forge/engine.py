@@ -1,6 +1,7 @@
-"""The workflow state machine: plan, design, build, check, review, report, delivery.
+"""Run workflows: plan, ask, then work through the task graph until it needs the user or is done.
 
-Stage and status live in SQLite, so a run continues from its last stage after a crash.
+Everything lives in SQLite, so a run continues where it was after a crash. `state.py` makes every change of state,
+`graph.py` says which tasks can start, `scheduler.py` which of those start now, and `steps.py` what each one does.
 """
 
 import asyncio
@@ -8,9 +9,10 @@ import json
 import os
 import re
 import secrets
+import time
 from collections.abc import Callable
 from dataclasses import asdict
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 import psutil
@@ -23,47 +25,46 @@ from .checks import CheckResult, run_checks
 from .compose import compose
 from .config import ProjectConfig, Settings, home
 from .context import ContextPackager, manifest, references, repo_map
-from .contract import ContextPack, Handoff, SkillReference
+from .contract import ContextPack, ErrorCategory, ExecutionResult, SkillReference
 from .db import DB, now
 from .definitions import Agent, Composed, Work
-from .envelope import handoff_from
 from .execution import Assignment, Blocked, Cancelled, ExecutionService, ForgeError, Outcome
+from .graph import Dependency, TaskGraph, path_lengths, resolve, validate_graph
+from .graph_store import REFUSED, GraphStore
 from .models import (
+    TASK_FINAL,
+    TASK_LEASED,
+    TASK_LIVE,
+    ApprovalStatus,
+    AskedTask,
+    Condition,
     Design,
-    Finding,
     Plan,
     PlanTask,
-    Review,
-    Revision,
+    Resource,
     Stage,
     Status,
     TaskStatus,
-    Triage,
     plan_model,
 )
-from .process import is_alive, kill_tree
+from .plans import WORK, build_graph, follow_up, plan_problems
+from .process import is_alive, kill_leftovers, kill_tree
 from .projects import project_stack, with_usual_tests
 from .registry import Registry, RegistryError
 from .registry_store import RegistryStore
 from .router import Router
-from .scheduler import MemoryGate, ResourceGuard, run_graph
-from .select import match_agents, pick_agent, select_skills
-from .validate import check_acceptance, check_tests, proven_by_checks
+from .scheduler import Candidate, Limits, MemoryGate, ResourceGuard, run_graph
+from .select import pick_agent, select_skills
+from .state import IllegalTransition, LeaseLost, StateService
+from .steps import Done, Steps
 from .workspace import GitError, MergeConflict, Workspace, git, head
 
-# What each stage needs, and who does it when an agent file from before capabilities names none.
-STAGES = {
-    "plan": (["requirements.analysis", "planning.delivery"], "cto"),
-    "design": (["architecture.design"], "architect"),
-    "triage": (["qa.failure_analysis"], "cto"),
-    "revise": (["planning.delivery", "qa.failure_analysis"], "cto"),
-    "review": (["review.change", "security.review"], "code-reviewer"),
-}
-FIXERS = {  # what each kind of fix needs
-    "code": (["backend.api"], "backend-dev"),
-    "tests": (["qa.test_design"], "test-engineer"),
-    "docs": (["docs.authoring"], "technical-writer"),
-}
+STAGE_OF = {
+    "design": Stage.DESIGN, "build": Stage.BUILD, "fix": Stage.BUILD, "check": Stage.CHECK, "triage": Stage.CHECK,
+    "review": Stage.REVIEW, "report": Stage.REPORT, "revise": Stage.REVISE,
+}  # fmt: skip
+PAUSED = "paused by you; `forge resume` continues"
+EXTRA = set(PlanTask.model_fields) - set(AskedTask.model_fields)  # what only a user can set on a task
 
 
 class Orchestrator:
@@ -76,11 +77,14 @@ class Orchestrator:
         gate: MemoryGate | None = None,
     ):
         self.db, self.settings, self.say = db, settings, say
+        self.state = StateService(db, settings.lease_seconds)
         self.store = RegistryStore(db)
         self.registry = Registry.load(settings, off=self.store.off())
         self.router = Router(db, adapters or all_adapters(settings), settings.quota_cooldown_minutes)
         self.guard = ResourceGuard(settings, gate)
         self.service = ExecutionService(db, settings, self.router, self.guard)
+        self.graphs = GraphStore(db, self.state, settings, self.registry)
+        self.steps = Steps(self)
 
     @property
     def agents(self) -> dict[str, Agent]:
@@ -108,16 +112,34 @@ class Orchestrator:
         path.mkdir(parents=True, exist_ok=True)
         return path
 
+    def files(self, cwd: Path) -> str:
+        return repo_map(cwd)
+
     def note(self, run_id: str, kind: str, message: str) -> None:
         self.db.event(run_id, kind, message)
         self.say(message)
 
-    def artifact(self, run_id: str, kind: str, name: str, text: str) -> Path:
+    def artifact(self, run_id: str, kind: str, name: str, text: str, task=None) -> Path:
+        """Store a file with the run. An earlier version under the same name is kept beside it."""
         path = self.run_dir(run_id) / name
-        path.write_text(text, "utf-8")
-        self.db.run("DELETE FROM artifacts WHERE run_id = ? AND path = ?", run_id, str(path))
-        self.db.insert("artifacts", run_id=run_id, kind=kind, path=str(path), created_at=now())
+        old = self.db.one("SELECT id FROM artifacts WHERE run_id = ? AND path = ?", run_id, str(path))
+        if old and path.exists():
+            n = 1
+            while (kept := path.with_name(f"{path.stem}.{n}{path.suffix}")).exists():
+                n += 1
+            path.replace(kept)
+            self.db.update("artifacts", old["id"], path=str(kept))
+        path.write_text(text, "utf-8", newline="\n")
+        if not old or path != Path(self.db.one("SELECT path FROM artifacts WHERE id = ?", old["id"])["path"]):
+            self._link(run_id, kind, path, task)
         return path
+
+    def _link(self, run_id: str, kind: str, path: Path, task=None) -> None:
+        lease = task and self.db.one("SELECT run_uuid FROM task_leases WHERE task_id = ?", task["id"])
+        self.db.insert(
+            "artifacts", run_id=run_id, kind=kind, path=str(path), created_at=now(),
+            task_id=task["id"] if task else None, run_uuid=lease["run_uuid"] if lease else None,
+        )  # fmt: skip
 
     def attach(self, run_id: str, files: list[tuple[str, bytes]]) -> None:
         """Store files from the user. Agents get copies inside their own worktree."""
@@ -132,7 +154,10 @@ class Orchestrator:
             names.append(name)
         self.db.update("workflow_runs", run_id, attachments=json.dumps(names))
 
-    def create_run(self, project, request: str, files: list[tuple[str, bytes]] = ()) -> str:
+    def create_run(
+        self, project, request: str, files: list[tuple[str, bytes]] = (), *, draft: bool = False
+    ) -> str:
+        """Record a request. Unless it is a draft, it is ready to be driven."""
         repo = Path(project["path"])
         cfg = with_usual_tests(ProjectConfig.model_validate_json(project["config"]), repo)
         if git(repo, "status", "--porcelain").strip():
@@ -140,11 +165,15 @@ class Orchestrator:
                 f"{repo} has uncommitted changes. Commit or stash them, because agents start from a commit."
             )
         run_id = f"{datetime.now():%y%m%d}-{secrets.token_hex(2)}"
-        self.db.insert(
-            "workflow_runs", id=run_id, project_id=project["id"], request=request, stage=Stage.PLAN,
-            status=Status.RUNNING, base_sha=head(repo, cfg.base_branch), config=cfg.model_dump_json(),
-            created_at=now(), updated_at=now(),
-        )  # fmt: skip
+        with self.db.tx():
+            self.db.insert(
+                "workflow_runs", id=run_id, project_id=project["id"], request=request, stage=Stage.PLAN,
+                status=Status.DRAFT, base_sha=head(repo, cfg.base_branch), config=cfg.model_dump_json(),
+                created_at=now(), updated_at=now(),
+            )  # fmt: skip
+            self.state.event(run_id, "workflow_created", actor="user", project=project["name"])
+            if not draft:
+                self.state.workflow(run_id, Status.RUNNING, actor="user")
         self.attach(run_id, files)
         self.note(run_id, "run", f"run {run_id} created")
         return run_id
@@ -152,136 +181,388 @@ class Orchestrator:
     def active(self) -> str | None:
         """The run a FORGE process is working on now, if any."""
         for r in self.db.all("SELECT * FROM workflow_runs WHERE owner_pid IS NOT NULL"):
-            if is_alive(r["owner_pid"], r["owner_started"]):
+            if self._working(r):
                 return r["id"]
         return None
 
+    def _working(self, run) -> bool:
+        return is_alive(run["owner_pid"], run["owner_started"])
+
     # ---- decisions by the user ---------------------------------------------------------------
 
-    def pending(self, run_id: str):
-        return self.db.one("SELECT * FROM approvals WHERE run_id = ? AND status = 'pending'", run_id)
+    def pending(self, run_id: str, task: str | None = None):
+        """The oldest open question to the user, or the one about a certain task."""
+        return self.db.one(
+            """SELECT a.* FROM approvals a LEFT JOIN tasks t ON t.id = a.task_id
+               WHERE a.run_id = ? AND a.status = 'pending' AND (? IS NULL OR t.key = ?) ORDER BY a.id""",
+            run_id, task, task,
+        )  # fmt: skip
 
-    def _ask(self, run_id: str, kind: str, message: str) -> None:
+    def _ask(self, run_id: str, kind: str, message: str, **payload) -> None:
         with self.db.tx():
-            self.db.insert("approvals", run_id=run_id, kind=kind, created_at=now())
-            self.db.update("workflow_runs", run_id, status=Status.WAITING, reason=message)
+            if self.row(run_id)["status"] == Status.RUNNING:
+                self.state.workflow(run_id, Status.WAITING, reason=message, pause_requested=0)
+            self.state.ask(run_id, kind, **payload)
         self.note(run_id, "approval", message)
 
-    def approve(self, run_id: str, comment: str = "", merge: bool = False) -> bool:
+    def _asked(self, run_id: str, task: str | None):
+        if (asked := self.pending(run_id, task)) is None:
+            about = f"about task {task}" if task else f"(status: {self.row(run_id)['status']})"
+            raise ForgeError(f"run {run_id} is not waiting for approval {about}")
+        if asked["kind"] == "task" and not task:  # an answer meant for something else must not let it run
+            key = self.db.one("SELECT key FROM tasks WHERE id = ?", asked["task_id"])["key"]
+            raise ForgeError(f"run {run_id} asks about task {key}; name it with --task {key}")
+        return asked
+
+    def _decide(self, asked, status: ApprovalStatus, comment: str):
+        """Record the answer. Returns the run as it is now, which may have changed since the user looked."""
+        run = self.row(asked["run_id"])
+        if run["cancel_requested"]:
+            raise ForgeError(f"run {run['id']} is being cancelled")
+        try:
+            self.state.decide(asked["id"], status, comment)
+        except IllegalTransition as e:
+            raise ForgeError(f"run {asked['run_id']} was answered from somewhere else just now") from e
+        return run
+
+    def approve(
+        self,
+        run_id: str,
+        comment: str = "",
+        merge: bool = False,
+        *,
+        task: str | None = None,
+        start: bool = True,
+    ) -> bool:
         """Apply an approval. Returns True if the workflow should continue."""
-        run, asked = self.row(run_id), self.pending(run_id)
-        if asked is None:
-            raise ForgeError(f"run {run_id} is not waiting for approval (status: {run['status']})")
+        asked = self._asked(run_id, task)
         kind = asked["kind"]
         if kind == "questions" and not comment:
             raise ForgeError('the plan has open questions; answer them with --answer "..."')
         if merge and kind != "delivery":
             raise ForgeError("--merge only applies to the final delivery")
-        if merge:
-            self.workspace(run).merge_to_base(self.config(run).base_branch)
-        notes = run["notes"] + (f"\n{comment}" if comment else "")
         with self.db.tx():
-            self.db.update("approvals", asked["id"], status="approved", comment=comment, decided_at=now())
-            state = {"status": Status.RUNNING, "reason": "", "notes": notes}
-            if kind == "questions":
-                state["stage"] = Stage.PLAN
-            elif kind == "plan":
-                self._create_tasks(run_id, Plan.model_validate_json(run["plan"]))
-                state["stage"] = Stage.DESIGN
+            run = self._decide(asked, ApprovalStatus.APPROVED, comment)
+            notes = {"notes": run["notes"] + (f"\n{comment}" if comment else "")}
+            if merge:  # only once the answer is ours; if it fails, the question stays open
+                self.workspace(run).merge_to_base(self.config(run).base_branch)
+            if kind == "task":
+                self.state.task(
+                    asked["task_id"], TaskStatus.READY, expect=TaskStatus.WAITING_APPROVAL, actor="user"
+                )
+                self.db.update("workflow_runs", run_id, **notes)
+                if run["status"] == Status.WAITING:
+                    self.state.workflow(run_id, Status.RUNNING, actor="user")
+            elif kind == "delivery":
+                how = "merged" if merge else "approved"
+                self.state.workflow(run_id, Status.DELIVERED, reason=how, actor="user", **notes)
             else:
-                state |= {"status": Status.DELIVERED, "reason": "merged" if merge else "approved"}
-            self.db.update("workflow_runs", run_id, **state)
+                if kind == "plan":
+                    self.graphs.start(run)
+                go_on = Status.RUNNING if start or kind == "questions" else Status.READY
+                self.state.workflow(run_id, go_on, actor="user", **notes)
         if kind == "delivery":
             self.workspace(run).close()
             target = f"merged into {self.config(run).base_branch}" if merge else f"ready on forge/{run_id}"
             self.note(run_id, "run", f"delivered: {target}")
-        return kind != "delivery"
+        return kind != "delivery" and not self._working(self.row(run_id))
 
-    def reject(self, run_id: str, reason: str) -> None:
-        run, asked = self.row(run_id), self.pending(run_id)
-        if asked is None:
-            raise ForgeError(f"run {run_id} is not waiting for approval (status: {run['status']})")
+    def reject(self, run_id: str, reason: str, task: str | None = None) -> bool:
+        """Refuse what was asked. Returns True if the workflow should continue."""
+        asked = self._asked(run_id, task)
         with self.db.tx():
-            self.db.update("approvals", asked["id"], status="rejected", comment=reason, decided_at=now())
-            if asked["kind"] == "delivery":
+            run = self._decide(asked, ApprovalStatus.REJECTED, reason)
+            state = {}
+            if asked["kind"] == "task":
+                self._refuse(asked["task_id"], reason)
+            elif asked["kind"] == "delivery":
                 # Later agents, the reviewer included, must see the decision. It also earns new fix rounds.
-                notes = f"{run['notes']}\nDelivery rejected: {reason}"
-                state = {"stage": Stage.REVISE, "notes": notes, "fix_round": 0}
+                state = {"notes": f"{run['notes']}\nDelivery rejected: {reason}", "fix_round": 0}
+                self.graphs.adopt(run)
+                node = follow_up("revise", self.graphs.next_number(run_id, "revise"))
+                self.graphs.extend(run_id, [node], "the user rejected the delivery", author="user")
+                state["stage"] = Stage.REVISE
             else:
                 state = {"stage": Stage.PLAN, "notes": f"{run['notes']}\nPlan feedback: {reason}"}
-            self.db.update("workflow_runs", run_id, status=Status.RUNNING, reason="", **state)
+            if run["status"] == Status.WAITING:
+                self.state.workflow(run_id, Status.RUNNING, actor="user", **state)
+        return not self._working(self.row(run_id))
+
+    def _refuse(self, task_id: int, reason: str) -> None:
+        """A refused task never runs. Work that can do without it goes on; the rest stays blocked."""
+        row = self.db.one("SELECT * FROM tasks WHERE id = ?", task_id)
+        to = TaskStatus.SKIPPED if row["optional"] else TaskStatus.BLOCKED
+        why = f"you refused it: {reason}"
+        self.state.task(task_id, to, reason=why, actor="user", failure=REFUSED, summary=why)
+
+    def pause(self, run_id: str) -> str:
+        """Start nothing more. Work in progress is allowed to finish, so none of it is lost."""
+        with self.db.tx():
+            run = self.row(run_id)
+            if run["status"] != Status.RUNNING:
+                raise ForgeError(f"run {run_id} is {run['status']}, so there is nothing to pause")
+            if self._working(run):
+                self.db.update("workflow_runs", run_id, pause_requested=1)
+                self.state.event(run_id, "pause_requested", actor="user")
+                return "pausing; tasks that are running will finish first"
+        self._recover(run)
+        self.state.workflow(run_id, Status.PAUSED, reason=PAUSED, actor="user", pause_requested=0)
+        return "paused"
 
     def cancel(self, run_id: str) -> str:
-        run = self.row(run_id)
-        if run["status"] in (Status.DELIVERED, Status.CANCELLED):
-            raise ForgeError(f"run {run_id} is already {run['status']}")
-        self.db.update("workflow_runs", run_id, cancel_requested=1)
-        if is_alive(run["owner_pid"], run["owner_started"]):
-            return "cancel requested; the running agent is being stopped"
+        with self.db.tx():
+            run = self.row(run_id)
+            if run["status"] in (Status.DELIVERED, Status.CANCELLED):
+                raise ForgeError(f"run {run_id} is already {run['status']}")
+            if self._working(run):
+                self.db.update("workflow_runs", run_id, cancel_requested=1)
+                return "cancel requested; the running agent is being stopped"
         self._recover(run)
         self._finish_cancel(run)
         return "cancelled"
 
     def _finish_cancel(self, run) -> None:
+        run_id, ws = run["id"], self.workspace(run)
+        for t in self.graphs.tasks(run_id):
+            if t["kind"] in WORK and t["status"] in TASK_LIVE:
+                self.save_partial(run_id, ws, t, "cancelled")
         with self.db.tx():
-            self.db.run(
-                "UPDATE approvals SET status = 'cancelled' WHERE run_id = ? AND status = 'pending'", run["id"]
+            for a in self.db.all("SELECT id FROM approvals WHERE run_id = ? AND status = 'pending'", run_id):
+                self.state.decide(a["id"], ApprovalStatus.CANCELLED)
+            for t in self.graphs.tasks(run_id):
+                if t["status"] not in TASK_FINAL:
+                    self.state.task(
+                        t["id"], TaskStatus.CANCELLED, reason="the run was cancelled", actor="user"
+                    )
+            self.state.workflow(
+                run_id,
+                Status.CANCELLED,
+                reason="cancelled by user",
+                actor="user",
+                recover=True,
+                pause_requested=0,
             )
-            self.db.update("workflow_runs", run["id"], status=Status.CANCELLED, reason="cancelled by user")
-        ws = self.workspace(run)
-        for t in self.db.all("SELECT key FROM tasks WHERE run_id = ?", run["id"]):
-            ws.drop_task(t["key"])
+        for t in self.graphs.tasks(run_id):
+            if t["kind"] in WORK:
+                ws.drop_task(t["key"])
         ws.close()
-        self.note(run["id"], "run", f"run {run['id']} cancelled; finished work stays on {ws.branch}")
+        self.note(run_id, "run", f"run {run_id} cancelled; finished work stays on {ws.branch}")
+
+    def start(self, run_id: str) -> None:
+        """Begin a draft, or work whose plan was approved to start later."""
+        run = self.row(run_id)
+        if run["status"] not in (Status.DRAFT, Status.READY):
+            raise ForgeError(f"run {run_id} is {run['status']}; only a draft or a ready run can be started")
+        self.state.workflow(run_id, Status.RUNNING, actor="user")
 
     def prepare_resume(self, run_id: str, more_fixes: bool = False) -> None:
         run = self.row(run_id)
-        if run["status"] in (Status.DELIVERED, Status.CANCELLED):
-            raise ForgeError(f"run {run_id} is already {run['status']}")
-        if run["status"] == Status.WAITING:
-            raise ForgeError(f"run {run_id} is waiting for you: {run['reason']}")
-        if is_alive(run["owner_pid"], run["owner_started"]):
-            raise ForgeError(f"run {run_id} is already running (pid {run['owner_pid']})")
+        self._may_continue(run)
         # The commands may have been corrected since. Only the user can register them, never an agent.
         current = ProjectConfig.model_validate_json(self.project(run)["config"])
         cfg = self.config(run).model_copy(
             update={k: getattr(current, k) for k in ("setup", "checks", "skills", "resolutions")}
         )
-        extra = {"config": with_usual_tests(cfg, Path(self.project(run)["path"])).model_dump_json()}
-        failed_fix = self.db.one(
-            "SELECT 1 FROM tasks WHERE run_id = ? AND kind = 'fix' AND status = 'failed'", run_id
-        )
-        if failed_fix and any(not r.passed for r in self.checks(run_id)):
-            # The fix answered an old check result, and its cause may be gone. Look again instead of repeating it.
-            self.db.run(
-                """UPDATE tasks SET status = 'superseded'
-                   WHERE run_id = ? AND kind = 'fix' AND status IN ('failed', 'pending')""",
-                run_id,
+        values = {"config": with_usual_tests(cfg, Path(self.project(run)["path"])).model_dump_json()}
+        with self.db.tx():
+            self.graphs.adopt(run)
+            values |= self._retry_failed(run)
+            if more_fixes:
+                values["fix_round"] = 0
+            self._continue(run, **values, pause_requested=0)
+
+    def _may_continue(self, run) -> None:
+        run_id, status = run["id"], run["status"]
+        if status in (Status.DELIVERED, Status.CANCELLED):
+            raise ForgeError(f"run {run_id} is already {status}")
+        if status == Status.WAITING:
+            raise ForgeError(f"run {run_id} is waiting for you: {run['reason']}")
+        if status in (Status.DRAFT, Status.READY):
+            raise ForgeError(f"run {run_id} has not started; use `forge workflow start {run_id}`")
+        if self._working(run):
+            raise ForgeError(f"run {run_id} is already running (pid {run['owner_pid']})")
+
+    def _continue(self, run, **values) -> None:
+        if run["status"] == Status.RUNNING:  # its process has gone, so there is no change of state to make
+            self.db.update("workflow_runs", run["id"], reason="", **values)
+            self.state.event(run["id"], "workflow_resumed", actor="user", cause="an interruption")
+        else:
+            self.state.workflow(run["id"], Status.RUNNING, actor="user", recover=True, **values)
+
+    def _retry_failed(self, run) -> dict:
+        """Put failed tasks back in line. Returns changes to the run's row."""
+        run_id = run["id"]
+        failed = self.graphs.stuck(run_id)
+        again = [t for t in failed if t["kind"] in ("fix", "triage")]
+        if again and any(not r.passed for r in self.checks(run_id)):
+            # These answered an old check result, and its cause may be gone. Look again instead of repeating them.
+            for t in failed:
+                self.state.task(
+                    t["id"],
+                    TaskStatus.SKIPPED,
+                    reason="the checks run again first",
+                    actor="user",
+                    recover=True,
+                )
+            nodes = self.graphs.finish(run_id, [])
+            # The new check answers whatever is still open, such as the check whose triage failed.
+            nodes[0].depends_on = [
+                Dependency(task=t["key"], condition=Condition.FINISHED) for t in self.graphs.stuck(run_id)
+            ]
+            self.graphs.extend(run_id, nodes, "resumed: the checks run again", author="user")
+            # The round that failed does not count.
+            fixes = any(t["kind"] == "fix" for t in again)
+            return {"fix_round": max(0, run["fix_round"] - fixes)}
+        for t in failed:
+            self.state.task(t["id"], TaskStatus.PENDING, reason="retried", actor="user", recover=True)
+        return {}
+
+    def retry_task(self, run_id: str, key: str) -> None:
+        """Try one failed task again, or ask again about one the user refused."""
+        run = self.row(run_id)
+        task = self.db.one("SELECT * FROM tasks WHERE run_id = ? AND key = ?", run_id, key)
+        if task is None:
+            raise ForgeError(f"run {run_id} has no task {key}")
+        self._may_continue(run)
+        refused = task["status"] == TaskStatus.BLOCKED and task["failure"] == REFUSED
+        if not refused and task["status"] != TaskStatus.FAILED:
+            raise ForgeError(
+                f"task {key} is {task['status']}; only a failed or refused task can be tried again"
             )
-            extra |= {"stage": Stage.CHECK, "fix_round": max(0, run["fix_round"] - 1)}
-        self.db.run("UPDATE tasks SET status = 'pending' WHERE run_id = ? AND status = 'failed'", run_id)
-        if more_fixes:
-            extra["fix_round"] = 0
-        self.db.update("workflow_runs", run_id, status=Status.RUNNING, reason="", **extra)
+        if (
+            not refused
+            and task["id"] not in {t["id"] for t in self.graphs.stuck(run_id)}
+            and not task["optional"]
+        ):
+            raise ForgeError(f"a later step already dealt with the failure of task {key}")
+        if task["optional"] and any(
+            t["kind"] == "check" and t["status"] in TASK_FINAL - {TaskStatus.SKIPPED}
+            for t in self.graphs.tasks(run_id)
+        ):
+            raise ForgeError(
+                f"the checks already ran without task {key}; ask for it when you review the delivery"
+            )
+        with self.db.tx():
+            self.state.task(
+                task["id"], TaskStatus.PENDING, reason="retried", actor="user", recover=True, failure=None
+            )
+            self._continue(run, pause_requested=0)
+
+    # ---- the plan and the graph ---------------------------------------------------------------
+
+    def plan(self, run_id: str) -> Plan:
+        if not (text := self.row(run_id)["plan"]):
+            raise ForgeError(f"run {run_id} has no plan yet")
+        return Plan.model_validate_json(text)
+
+    def edit_plan(self, run_id: str, data: dict) -> None:
+        """Replace the plan that waits for approval with the user's version, checked like the planner's."""
+        run, asked = self.row(run_id), self.pending(run_id)
+        if asked is None or asked["kind"] != "plan":
+            raise ForgeError(f"run {run_id} has no plan waiting for approval, so it cannot be edited")
+        writers = self._writers(self.registry_for(run))
+        schema = self._plan_model(writers, PlanTask)
+        plan = schema.model_validate(data)
+        if plan.open_questions:
+            raise ForgeError("remove open_questions, or answer them in the requirements")
+        self._propose(run, Plan(**plan.model_dump()), writers, author="user")
+
+    def graph(self, run_id: str, revision: int | None = None) -> TaskGraph:
+        """A stored version of the graph; the newest one by default."""
+        return self.graphs.get(run_id, revision)
+
+    def problems(self, run_id: str) -> list[str]:
+        """What would stop the newest graph from running, checked against today's agents."""
+        registry = self.registry_for(self.row(run_id))
+        return validate_graph(
+            self.graphs.get(run_id), max_tasks=self.settings.max_graph_tasks,
+            max_depth=self.settings.max_graph_tasks,  # planned depth was checked; fix rounds add to it
+            capabilities=registry.capabilities, agents=registry.agents,
+        )  # fmt: skip
+
+    def _writers(self, registry: Registry, stack=()) -> list[Agent]:
+        return [
+            a for a in registry.agents.values()
+            if a.writes and not (a.project_types and stack and not set(a.project_types) & set(stack))
+        ]  # fmt: skip
+
+    def _plan_model(self, writers: list[Agent], base: type = AskedTask) -> type[Plan]:
+        roles = {a.id: a.writes for a in writers}
+        offered = sorted({c for a in writers for c in a.capabilities})
+        return plan_model(roles, offered, plan_problems(self.settings, roles), base)
+
+    def _propose(self, run, plan: Plan, writers: list[Agent], author: str) -> None:
+        """Save a plan as a new version of the graph and ask the user about it."""
+        run_id = run["id"]
+        graph = build_graph(plan, {a.id: a.writes for a in writers})
+        path = self.artifact(run_id, "plan", "plan.md", report.plan_markdown(plan))
+        with self.db.tx():
+            self.db.update("workflow_runs", run_id, plan=plan.model_dump_json())
+            if plan.open_questions:
+                questions = "\n".join(f"  {i}. {q}" for i, q in enumerate(plan.open_questions, 1))
+                return self._ask(
+                    run_id, "questions", f"the plan has open questions:\n{questions}",
+                    action="Answer the planner's questions", reason="a wrong guess would waste the work",
+                    choices=["answer", "reject"],
+                )  # fmt: skip
+            revision = self.graphs.save(
+                run_id, graph, "edited by the user" if author == "user" else "planned", author
+            )
+            self.state.event(
+                run_id, "plan_validated", revision=revision, tasks=len(graph.tasks), hash=graph.plan_hash
+            )
+            risks = [t.risk for t in plan.tasks]
+            self._ask(
+                run_id, "plan", f"plan ready with {len(plan.tasks)} tasks: {path}", revision=revision,
+                action="Start the work in this plan", reason=plan.summary,
+                files=sorted({f for t in graph.tasks for f in t.files}),
+                risk=next((r for r in ("high", "medium") if r in risks), "low"), choices=["approve", "edit", "reject"],
+                new_dependencies=plan.new_dependencies,
+            )  # fmt: skip
 
     # ---- main loop ---------------------------------------------------------------------------
 
     async def drive(self, run_id: str) -> str:
         """Advance a run until it needs the user or ends. Returns the final status."""
         self._claim(run_id)
+        alive = asyncio.create_task(self._stay_alive(run_id))
         try:
             self._recover(self.row(run_id))
-            while (run := self.row(run_id))["status"] == Status.RUNNING:
-                self._stop_if_cancelled(run_id)
-                await getattr(self, f"_stage_{run['stage']}")(run)
+            with self.db.tx():
+                self.graphs.adopt(self.row(run_id))
+            while not self._released(run_id):
+                run = self.row(run_id)
+                self.stop_if_cancelled(run_id)
+                await (self._advance(run_id) if run["graph_version"] else self._plan(run))
         except Cancelled:
             self._finish_cancel(self.row(run_id))
+        except LeaseLost as e:  # someone else has the work now, so this process must not touch it
+            raise ForgeError(f"stopped, because the work was taken over: {e}") from e
         except (Blocked, GitError) as e:
-            self.db.update("workflow_runs", run_id, status=Status.BLOCKED, reason=str(e))
-            self.note(run_id, "blocked", f"stopped: {e}")
+            self._recover(self.row(run_id))
+            if self._cancelled(run_id):
+                self._finish_cancel(self.row(run_id))
+            else:
+                self._block(run_id, str(e))
+        except Exception as e:
+            if self.row(run_id)["status"] == Status.RUNNING:
+                why = f"FORGE hit an error: {type(e).__name__}: {e}"
+                self.state.workflow(run_id, Status.FAILED, reason=why)
+                self.note(run_id, "failed", why)
+            raise
         finally:
-            self.db.update("workflow_runs", run_id, owner_pid=None, owner_started=None)
+            alive.cancel()
+            self._release(run_id)
         return self.row(run_id)["status"]
+
+    def _block(self, run_id: str, reason: str) -> None:
+        self.state.workflow(run_id, Status.BLOCKED, reason=reason, pause_requested=0)
+        self.note(run_id, "blocked", f"stopped: {reason}")
+
+    async def _stay_alive(self, run_id: str) -> None:
+        while True:
+            await asyncio.sleep(self.settings.lease_seconds / 3)
+            self.state.renew(run_id)
 
     def _claim(self, run_id: str) -> None:
         with self.db.tx():
@@ -291,47 +572,274 @@ class Orchestrator:
             me = psutil.Process(os.getpid())
             self.db.update("workflow_runs", run_id, owner_pid=me.pid, owner_started=me.create_time())
 
+    def _release(self, run_id: str) -> None:
+        self.db.run(
+            "UPDATE workflow_runs SET owner_pid = NULL, owner_started = NULL WHERE id = ? AND owner_pid = ?",
+            run_id, os.getpid(),
+        )  # fmt: skip
+
+    def _released(self, run_id: str) -> bool:
+        """Let go of a run that needs the user, unless an answer or a cancel came in just now."""
+        with self.db.tx():
+            run = self.row(run_id)
+            if run["status"] == Status.RUNNING or (
+                run["cancel_requested"] and run["status"] != Status.CANCELLED
+            ):
+                return False
+            self._release(run_id)
+        return True
+
     def _recover(self, run) -> None:
-        """Clean up after a crash: stop leftover agents, keep committed work, retry the rest."""
+        """Clean up after a crash: stop leftover agents, keep committed work, retry the rest.
+
+        Only called when no other process works on the run. A live lease of another process is an error.
+        """
         run_id, ws = run["id"], self.workspace(run)
+        rows = self.graphs.tasks(run_id)
+        left = [t for t in rows if t["status"] in TASK_LIVE]
+        stopped = self._stopped_at(run_id)
+        for t in left:
+            if t["status"] in TASK_LEASED:
+                self.state.recover_lease(t["id"])
         for r in self.db.all("SELECT * FROM agent_runs WHERE run_id = ? AND status = 'running'", run_id):
             if r["pid"]:
                 kill_tree(r["pid"], r["pid_started"])
             self.db.update(
-                "agent_runs",
-                r["id"],
-                status="interrupted",
-                state="cancelled",
-                error_kind="cancelled",
-                error="FORGE stopped while this was running",
-                ended_at=now(),
+                "agent_runs", r["id"], status="interrupted", state="cancelled", error_kind="cancelled",
+                error="FORGE stopped while this was running", ended_at=stopped or now(),
+            )  # fmt: skip
+            self.state.event(
+                run_id, "attempt_interrupted", task_id=r["task_id"], run_uuid=r["uuid"], agent=r["agent"]
             )
-        for t in self.db.all("SELECT * FROM tasks WHERE run_id = ? AND status = 'running'", run_id):
-            ws.ensure_main(run["base_sha"])
-            if ws.committed(t["key"], t["base_sha"]):
-                ws.merge_task(t["key"])  # a no-op if it was merged already
-                self.db.update("tasks", t["id"], status=TaskStatus.DONE)
+        kill_leftovers(self.run_dir(run_id))  # checks have no row of their own
+        for t in rows:
+            if t["kind"] in WORK and t["status"] == TaskStatus.SUCCEEDED and ws.task_dir(t["key"]).exists():
                 ws.drop_task(t["key"])
-                self.note(run_id, "recover", f"kept finished task {t['key']}")
-            else:
-                self._save_partial(run_id, ws, t["key"], "interrupted")
-                self.db.update("tasks", t["id"], status=TaskStatus.PENDING)
-                self.note(run_id, "recover", f"task {t['key']} was interrupted and will be retried")
+        for t in left:
+            if t["kind"] in WORK and t["status"] in TASK_LEASED:
+                ws.ensure_main(run["base_sha"])
+                if not ws.committed(t["key"], t["base_sha"]):
+                    self.save_partial(run_id, ws, t, "interrupted")
+                elif self._merge_recovered(run_id, ws, t):
+                    self._accept_recovered(run, t)
+                    ws.drop_task(t["key"])
+                    self.note(run_id, "recover", f"kept finished task {t['key']}")
+                    continue
+            self.db.run(  # its answer was lost with FORGE, so the attempt did not succeed after all
+                """UPDATE agent_runs SET status = 'interrupted', error = 'FORGE stopped before using its result'
+                   WHERE status = 'succeeded' AND uuid = (SELECT run_uuid FROM task_leases WHERE task_id = ?)""",
+                t["id"],
+            )
+            self.state.task(t["id"], TaskStatus.PENDING, reason="interrupted")
+            self.note(run_id, "recover", f"task {t['key']} was interrupted and will be retried")
 
-    def _save_partial(self, run_id: str, ws: Workspace, key: str, why: str) -> None:
-        dest = self.run_dir(run_id) / f"{key}-{why}-{secrets.token_hex(2)}.patch"
-        if ws.save_patch(ws.task_dir(key), dest):
-            self.db.insert("artifacts", run_id=run_id, kind="partial-diff", path=str(dest), created_at=now())
+    def _stopped_at(self, run_id: str) -> str | None:
+        """When a FORGE that died last showed a sign of life, so the time since does not count as work."""
+        last = self.db.one(
+            "SELECT MAX(expires_at) AS at FROM task_leases WHERE task_id IN (SELECT id FROM tasks WHERE run_id = ?)",
+            run_id,
+        )["at"]
+        if last is None or time.time() < last:  # it stopped a moment ago
+            return None
+        at = datetime.fromtimestamp(last - self.settings.lease_seconds, UTC).isoformat(timespec="seconds")
+        self.state.event(run_id, "workflow_interrupted", stopped=at)
+        return at
+
+    def _merge_recovered(self, run_id: str, ws: Workspace, task) -> bool:
+        try:
+            ws.merge_task(task["key"])  # a no-op if it was merged already
+            return True
+        except MergeConflict:
+            self._drop_conflict(run_id, ws, task, task["base_sha"])
+            return False
+
+    def _drop_conflict(self, run_id: str, ws: Workspace, task, base: str) -> None:
+        """Keep work that does not fit the branch as a patch, for the next attempt starts afresh."""
+        patch = git(ws.repo, "diff", "--binary", base, ws.task_branch(task["key"]))
+        self.artifact(run_id, "conflict", f"{task['key']}-conflict.patch", patch, task)
+        ws.drop_task(task["key"])
+
+    def _accept_recovered(self, run, task) -> None:
+        """Work that was committed had passed its gates; only the last note about it is missing."""
+        lease = self.db.one("SELECT run_uuid FROM task_leases WHERE task_id = ?", task["id"])["run_uuid"]
+        last = self.db.one("SELECT * FROM agent_runs WHERE uuid = ? AND result IS NOT NULL", lease)
+        said = ExecutionResult.model_validate_json(last["result"]) if last else None
+        done = Done(
+            attempt=lease, engine=last["engine"] if last else "",
+            summary=said.summary if said else "finished before FORGE stopped",
+            files=[f.path for f in said.changed_files] if said else [],
+        )  # fmt: skip
+        if last:  # its attempt did succeed, even if it was marked as interrupted just now
+            self.db.update("agent_runs", last["id"], status="succeeded", error_kind=None, error=None)
+        with self.db.tx():
+            if task["status"] == TaskStatus.RUNNING:
+                self.state.task(task["id"], TaskStatus.VALIDATING, run_uuid=lease)
+            self._save(run["id"], task, done)
+
+    def save_partial(self, run_id: str, ws: Workspace, task, why: str) -> None:
+        dest = self.run_dir(run_id) / f"{task['key']}-{why}-{secrets.token_hex(2)}.patch"
+        if ws.save_patch(ws.task_dir(task["key"]), dest):
+            self._link(run_id, "partial-diff", dest, task)
 
     def _cancelled(self, run_id: str) -> bool:
         return bool(self.row(run_id)["cancel_requested"])
 
-    def _stop_if_cancelled(self, run_id: str) -> None:
+    def stop_if_cancelled(self, run_id: str) -> None:
         if self._cancelled(run_id):
             raise Cancelled
 
-    def _go(self, run_id: str, stage: Stage, **values) -> None:
-        self.db.update("workflow_runs", run_id, stage=stage, **values)
+    # ---- running the graph ---------------------------------------------------------------------
+
+    async def _advance(self, run_id: str) -> None:
+        """Run every task that can run, then say why nothing more can."""
+        await run_graph(
+            lambda: self._ready(run_id),
+            lambda c: self._task(run_id, c.id),
+            self._limits,
+            stop=lambda: bool(self.row(run_id)["pause_requested"] or self.row(run_id)["cancel_requested"]),
+            waiting=self._passed_over,
+        )
+        self.stop_if_cancelled(run_id)
+        self._settle(run_id)
+
+    def _limits(self) -> Limits:
+        s = self.settings
+        own = {a.id: a.max_parallel_runs for a in self.registry.agents.values() if a.max_parallel_runs}
+        return Limits(total=s.max_parallel_tasks or s.max_coding_agents, heavy=s.max_heavy_checks, agents=own)
+
+    def _passed_over(self, reasons: dict[int, str], overtaken: list[int]) -> None:
+        for task_id, why in reasons.items():
+            self.db.run(
+                "UPDATE tasks SET reason = ?, passed_over = passed_over + ? WHERE id = ?",
+                why, task_id in overtaken, task_id,
+            )  # fmt: skip
+
+    def _ready(self, run_id: str) -> list[Candidate]:
+        """Work out which tasks can start now, and ask the user about those that need an approval."""
+        self._refresh(run_id)
+        states, roles = self.graphs.states(run_id), self.graphs.roles()
+        lengths = path_lengths(list(states.values()))
+        return [
+            Candidate(
+                id=t["id"], key=t["key"], agent=t["agent"], resource=Resource(t["resource"]),
+                writes=roles.get(t["agent"]) if t["kind"] in WORK else None, files=tuple(json.loads(t["files"])),
+                exclusive=t["kind"] not in WORK, path_length=lengths[t["key"]], priority=t["priority"],
+                passed_over=t["passed_over"],
+            )
+            for t in self.graphs.tasks(run_id) if t["status"] == TaskStatus.READY
+        ]  # fmt: skip
+
+    def _refresh(self, run_id: str) -> None:
+        with self.db.tx():
+            found = resolve(list(self.graphs.states(run_id).values()))
+            for t in self.graphs.tasks(run_id):
+                if (new := found.get(t["key"])) is None:
+                    continue
+                old, to = t["status"], new.status
+                if old != to:
+                    if old == TaskStatus.BLOCKED and to == TaskStatus.READY:
+                        self.state.task(t["id"], TaskStatus.PENDING)
+                    self.state.task(t["id"], to, reason=new.reason)
+                elif t["reason"] != new.reason and to != TaskStatus.READY and t["failure"] != REFUSED:
+                    self.db.update("tasks", t["id"], reason=new.reason)
+                if to == TaskStatus.READY and t["approval"] and not self._allowed(t["id"]):
+                    self._ask_about(run_id, t)
+
+    def _allowed(self, task_id: int) -> bool:
+        """Whether the user's last word on the task was yes."""
+        last = self.db.one("SELECT status FROM approvals WHERE task_id = ? ORDER BY id DESC", task_id)
+        return bool(last and last["status"] == ApprovalStatus.APPROVED)
+
+    def _ask_about(self, run_id: str, t) -> None:
+        self.state.task(t["id"], TaskStatus.WAITING_APPROVAL, reason=t["approval"])
+        self.state.ask(
+            run_id, "task", task_id=t["id"], action=t["title"], details=t["description"], reason=t["approval"],
+            files=json.loads(t["files"]), risk=t["risk"], choices=["approve", "reject"],
+        )  # fmt: skip
+        self.note(
+            run_id, "approval", f"task {t['key']} needs your approval before it starts: {t['approval']}"
+        )
+
+    async def _task(self, run_id: str, task_id: int) -> bool:
+        """Run one task to its end. Returns False if nothing new should start after it."""
+        run, task = self.row(run_id), self.db.one("SELECT * FROM tasks WHERE id = ?", task_id)
+        if task["approval"] and not self._allowed(task_id):  # the last word, whatever was scheduled
+            raise Blocked(f"task {task['key']} was not started: it needs an approval it does not have")
+        ws = self.workspace(run)
+        self.state.task(task_id, TaskStatus.QUEUED, expect=TaskStatus.READY, passed_over=0)
+        self.db.update("workflow_runs", run_id, stage=STAGE_OF[task["kind"]])
+        try:
+            done = await self.steps.do(self.row(run_id), task)
+            with self.db.tx():
+                self._save(run_id, task, done)
+        except (Blocked, MergeConflict) as e:
+            if isinstance(e, MergeConflict):
+                base = self.db.one("SELECT base_sha FROM tasks WHERE id = ?", task_id)["base_sha"]
+                self._drop_conflict(run_id, ws, task, base)
+            elif task["kind"] in WORK:
+                ws.drop_task(task["key"])
+            failure = getattr(e, "failure", "merge_conflict")
+            self.state.task(task_id, TaskStatus.FAILED, reason=str(e), failure=str(failure), summary=str(e))
+            if task["optional"]:
+                self.note(
+                    run_id, "task", f"{task['key']} failed, but the work can be delivered without it: {e}"
+                )
+            return bool(task["optional"])
+        if task["kind"] in WORK:
+            ws.drop_task(task["key"])
+            self.note(run_id, "task", f"{task['key']} done ({done.engine})")
+        return done.passed or bool(done.then)
+
+    def _save(self, run_id: str, task, done: Done) -> None:
+        """Everything a step produced, in one transaction, so a crash leaves all of it or none."""
+        if done.values:
+            self.db.update("workflow_runs", run_id, **done.values)
+        made = self.db.all(
+            "SELECT id FROM artifacts WHERE task_id = ? AND run_uuid = ?", task["id"], done.attempt
+        )
+        result = done.result(run_id, [a["id"] for a in made])
+        self.state.task(
+            task["id"], TaskStatus.SUCCEEDED if done.passed else TaskStatus.FAILED, run_uuid=done.attempt,
+            reason="" if done.passed else done.summary, summary=done.summary, failure=done.failure or None,
+            result=result.model_dump_json(),
+        )  # fmt: skip
+        if done.then:
+            self.graphs.extend(run_id, done.then, done.why, keep=task["id"])
+
+    def _settle(self, run_id: str) -> None:
+        """Nothing is running and nothing can start. Say what the run waits for."""
+        run, rows = self.row(run_id), self.graphs.tasks(run_id)
+        if failed := self.graphs.stuck(run_id):
+            return self._block(run_id, "; ".join(f"{_name(t)} failed: {t['summary']}" for t in failed))
+        if asked := [t for t in rows if t["status"] == TaskStatus.WAITING_APPROVAL]:
+            why = "; ".join(f"task {t['key']} needs your approval: {t['approval']}" for t in asked)
+            return self.state.workflow(run_id, Status.WAITING, reason=why, pause_requested=0)
+        if all(t["status"] in TASK_FINAL for t in rows):
+            self.db.update("workflow_runs", run_id, stage=Stage.DELIVERY)
+            path = self.run_dir(run_id) / "report.md"
+            changed = git(
+                self.workspace(run).ensure_main(run["base_sha"]),
+                "diff",
+                "--name-only",
+                run["base_sha"],
+                "HEAD",
+            )
+            return self._ask(
+                run_id, "delivery", f"work is ready on branch forge/{run_id}; report: {path}",
+                revision=run["graph_version"], action="Accept the finished work",
+                reason="the checks passed and the review left no serious finding", files=changed.splitlines(),
+                risk="low", choices=["approve", "approve and merge", "reject"],
+            )  # fmt: skip
+        if run["pause_requested"]:
+            self.state.workflow(run_id, Status.PAUSED, reason=PAUSED, actor="user", pause_requested=0)
+            return self.note(run_id, "run", "paused")
+        blocked = [t for t in rows if t["status"] == TaskStatus.BLOCKED]
+        if refused := [t for t in blocked if t["failure"] == REFUSED]:
+            why = "; ".join(f"task {t['key']} cannot run, {t['summary']}" for t in refused)
+            keys = " or ".join(f"`forge task retry {run_id}/{t['key']}`" for t in refused)
+            return self._block(run_id, f"{why}. To be asked again use {keys}, or cancel the run")
+        if blocked:
+            return self._block(run_id, "; ".join(f"{t['key']} {t['reason']}" for t in blocked))
 
     # ---- choosing and calling an agent -------------------------------------------------------
 
@@ -347,20 +855,25 @@ class Orchestrator:
         self.store.sync(found, project)
         return found
 
-    def _agent_for(self, registry: Registry, needs: list[str], usual: str, writes=None, stack=()) -> Agent:
-        """The best agent for the needs, one whose engines are ready if possible."""
+    def agent_for(
+        self, registry: Registry, needs: list[str], profile: str, writes=None, stack=()
+    ) -> tuple[Agent, str]:
+        """The best agent for the needs and why, one whose engines are ready if possible."""
 
         def no_engine(agent: Agent) -> str | None:
             return None if self.router.candidates(agent)[0] else "none of its engines is ready"
 
         for usable in (no_engine, None):
             try:
-                return pick_agent(registry, needs, writes=writes, stack=stack, usable=usable)[0]
+                agent, match = pick_agent(registry, needs, writes=writes, stack=stack, usable=usable)
+                return agent, match.reason
             except RegistryError as e:
                 problem = e
-        if (agent := registry.agents.get(usual)) and agent.writes == writes and not agent.capabilities:
-            return agent
-        raise Blocked(f"no agent can do this work. {problem}")
+        # Agent files from before capabilities can only be told apart by the kind of work they are for.
+        for agent in registry.agents.values():
+            if not agent.capabilities and agent.writes == writes and agent.profile == profile:
+                return agent, f"names no capabilities, but does {profile} work"
+        raise Blocked(f"no agent can do this work. {problem}", "no_agent")
 
     def compose(self, run, registry: Registry, agent: Agent, body: str, work: Work, pack=None) -> Composed:
         """The exact prompt for this work. It changes nothing, so a preview shows what would be sent."""
@@ -390,6 +903,7 @@ class Orchestrator:
         task=None,
         avoid: set[str] = frozenset(),
         pack: ContextPack | None = None,
+        requires_changes: bool = True,
         save_partial: Callable[[], None] = lambda: None,
     ) -> Outcome:
         run_id, ws = run["id"], self.workspace(run)
@@ -411,73 +925,91 @@ class Orchestrator:
             workflow_run_id=run_id, project_id=str(run["project_id"]), stage=run["stage"],
             task_id=task_id, agent=agent, workspace=ws, cwd=cwd,
             prompt=composed.prompt, composed=composed, context_id=context_id, paths=self.config(run).paths,
-            task_row_id=task["id"] if task else None, schema=schema, avoid=avoid,
+            task_row_id=task["id"] if task else None, schema=schema, avoid=avoid, requires_changes=requires_changes,
+            timeout_minutes=task["timeout_minutes"] if task else None,
+            max_attempts=task["max_attempts"] if task else None,
             allow_manifests=bool(plan and plan.new_dependencies and prompts.may_add_packages(agent)),
             context_refs=references(pack) if pack else [], context_tokens=pack.estimated_tokens if pack else None,
             skill_refs=[SkillReference(name=s.item_id, version=s.version, content_hash=s.content_hash) for s in skills],
         )  # fmt: skip
         if pack:
-            self.artifact(run_id, "context", f"context-{task_id}.json", manifest(pack))
+            self.artifact(run_id, "context", f"context-{task_id}.json", manifest(pack), task)
+
+        def phase(state: TaskStatus, attempt: str, reason: str) -> None:
+            if task:
+                self.state.task(task["id"], state, run_uuid=attempt or None, reason=reason)
+
         return await self.service.run(
             assignment,
             cancelled=lambda: self._cancelled(run_id),
             note=lambda kind, message: self.note(run_id, kind, message),
             save_partial=save_partial,
+            phase=phase,
         )
 
-    async def _ask_stage(self, run, name: str, prompt: str, cwd: Path, **kw) -> Outcome:
-        """Have the agent for a planning, design, triage or review step answer."""
-        needs, usual = STAGES[name]
-        registry, stack = self.registry_for(run), project_stack(self.config(run), cwd)
-        agent = self._agent_for(registry, needs, usual, stack=stack)
-        pack = kw.get("pack")
-        files = [i.path for i in pack.relevant_files] if pack else []
-        work = Work(
-            kind=name, capabilities=needs, text=f"{run['request']}\n{run['notes']}", files=files, stack=stack
-        )
-        return await self.call(run, registry, agent, prompt, cwd, work, **kw)
-
-    def _context(self, run, cwd: Path, summary: str, text: str = "", hints=(), acceptance=()) -> ContextPack:
+    def context(self, run, cwd: Path, summary: str, text: str = "", hints=(), acceptance=()) -> ContextPack:
         packager = ContextPackager(cwd, self.settings.context_budget_tokens, self.config(run).paths)
         return packager.pack(
             task_summary=summary, acceptance=list(acceptance), hints=list(hints), text=text or summary
         )
 
-    async def _checks(self, run, cwd: Path, log_dir: Path) -> list[CheckResult]:
-        def cancelled() -> bool:
-            return self._cancelled(run["id"])
+    def preview(self, task, agent_id: str | None = None) -> Composed:
+        """What the task's next prompt would be. No engine starts, and nothing is recorded or changed."""
+        if task["kind"] not in WORK:
+            raise ForgeError(
+                f"{task['key']} is a step of FORGE's own; only planned work and fixes have a preview"
+            )
+        run = dict(self.row(task["run_id"]))
+        if not run["design"]:
+            empty = Design(overview="(not designed yet)", files=[], interfaces="", decisions=[])
+            run["design"] = empty.model_dump_json()
+        main = self.workspace(run).main
+        cwd = main if (main / ".git").exists() else Path(self.project(run)["path"])
+        project = run["project_id"]
+        registry = Registry.load(
+            self.settings, project=Path(self.project(run)["path"]), off=self.store.off(project)
+        )
+        agent, body, work, pack = self.steps.task_work(run, task, cwd, registry, agent_id)
+        return self.compose(run, registry, agent, body, work, pack)
 
-        async with self.guard.slot(
-            "heavy", None, lambda m: self.note(run["id"], "queue", m), cancelled
-        ) as granted:
-            if not granted:
-                raise Cancelled
-            return await run_checks(self.config(run), cwd, log_dir, cancelled)
+    # ---- planning ----------------------------------------------------------------------------
 
-    # ---- stages ------------------------------------------------------------------------------
-
-    async def _stage_plan(self, run) -> None:
+    async def _plan(self, run) -> None:
         ws = self.workspace(run)
         cwd = ws.ensure_main(run["base_sha"])
         already_failing = await self._baseline(run, ws)
-        pack = self._context(run, cwd, run["request"])
         registry, stack = self.registry_for(run), project_stack(self.config(run), cwd)
-        writers = [
-            a for a in registry.agents.values()
-            if a.writes and not (a.project_types and stack and not set(a.project_types) & set(stack))
-        ]  # fmt: skip
+        writers = self._writers(registry, stack)
+        schema = self._plan_model(writers)
+        if plan := self._earlier_plan(run, schema):
+            return self._propose(run, plan, writers, "forge")
+        pack = self.context(run, cwd, run["request"])
         prompt = prompts.plan(run, self.config(run), already_failing, pack, repo_map(cwd), writers)
-        offered = sorted({c for a in writers for c in a.capabilities})
-        schema = plan_model({a.id: a.writes for a in writers}, offered)
-        plan: Plan = (await self._ask_stage(run, "plan", prompt, cwd, schema=schema, pack=pack)).data
-        plan = self._assign(run, plan, registry, stack)
-        self.db.update("workflow_runs", run["id"], plan=plan.model_dump_json())
-        path = self.artifact(run["id"], "plan", "plan.md", report.plan_markdown(plan))
-        if plan.open_questions:
-            questions = "\n".join(f"  {i}. {q}" for i, q in enumerate(plan.open_questions, 1))
-            self._ask(run["id"], "questions", f"the plan has open questions:\n{questions}")
-        else:
-            self._ask(run["id"], "plan", f"plan ready with {len(plan.tasks)} tasks: {path}")
+        done = await self.steps.ask(run, None, "plan", prompt, cwd, schema=schema, pack=pack)
+        self._propose(run, self._assign(run, done.data, registry, stack), writers, "planner")
+
+    def _earlier_plan(self, run, schema: type[Plan]) -> Plan | None:
+        """A plan the user approved before for the same request, code and settings. It costs no tokens."""
+        if run["plan"] or run["notes"].strip() or run["attachments"] != "[]":
+            return None
+        row = self.db.one(
+            """SELECT id, plan FROM workflow_runs WHERE project_id = ? AND request = ? AND base_sha = ? AND config = ?
+               AND trim(notes) = '' AND attachments = '[]' AND graph_version > 0 AND id != ? ORDER BY created_at DESC""",
+            run["project_id"], run["request"], run["base_sha"], run["config"], run["id"],
+        )  # fmt: skip
+        if row is None:
+            return None
+        plan = Plan.model_validate_json(row["plan"])
+        try:  # the agents may have changed since
+            schema.model_validate(
+                plan.model_dump(include=set(Plan.model_fields), exclude={"tasks": {"__all__": EXTRA}})
+            )
+        except ValueError:
+            return None
+        self.note(
+            run["id"], "plan", f"reusing the plan you approved for run {row['id']}: same request, same code"
+        )
+        return plan
 
     async def _baseline(self, run, ws: Workspace) -> list[CheckResult]:
         """Run the checks once before any work, so old failures are not blamed on agents."""
@@ -485,24 +1017,16 @@ class Orchestrator:
         if not path.exists():
             self.note(run["id"], "check", "running checks before any change")
             log_dir = self.run_dir(run["id"]) / "baseline"
-            results = await self._checks(run, ws.main, log_dir)
+            results = await self.run_checks(run, ws.main, log_dir)
             ws.reset(ws.main)
-            self._stop_if_cancelled(run["id"])
-            self._need_programs(results)  # before any agent spends time on work that cannot be checked
+            self.stop_if_cancelled(run["id"])
+            self.need_programs(results)  # before any agent spends time on work that cannot be checked
             self.artifact(run["id"], "checks", path.name, json.dumps([asdict(r) for r in results], indent=2))
             if failed := [r.name for r in results if not r.passed]:
                 self.note(
                     run["id"], "check", f"WARNING: already failing before any change: {', '.join(failed)}"
                 )
         return [r for r in self.checks(run["id"], path.name) if not r.passed]
-
-    def _need_programs(self, results: list[CheckResult]) -> None:
-        if missing := [r for r in results if r.missing]:
-            names = "; ".join(f"{r.name}: {r.detail}" for r in missing)
-            raise Blocked(
-                f"a check cannot start on this PC ({names}). Install the program, or correct the command in the "
-                "project settings, then resume"
-            )
 
     def _assign(self, run, plan: Plan, registry: Registry, stack: list[str]) -> Plan:
         """Give each task to an agent that offers what it needs, if the planner named one that does not."""
@@ -524,309 +1048,45 @@ class Orchestrator:
             tasks.append(PlanTask(**t.model_dump()))
         return Plan(**plan.model_dump(exclude={"tasks"}), tasks=tasks)
 
-    def _create_tasks(self, run_id: str, plan: Plan) -> None:
-        ids = {}
-        for t in plan.tasks:
-            needs = [c for c in t.capabilities if c in self.registry.capabilities]
-            match = next((m for m in match_agents(self.registry, needs) if m.agent == t.agent), None)
-            ids[t.key] = self.db.insert(
-                "tasks", run_id=run_id, key=t.key, kind="build", title=t.title, description=t.description,
-                agent=t.agent, acceptance=json.dumps(t.acceptance), status=TaskStatus.PENDING,
-                capabilities=json.dumps(t.capabilities), agent_reason=match.reason if match else "",
-            )  # fmt: skip
-        for t in plan.tasks:
-            for dep in set(t.depends_on):
-                self.db.insert("task_dependencies", task_id=ids[t.key], depends_on=ids[dep])
+    # ---- checks ------------------------------------------------------------------------------
 
-    async def _stage_design(self, run) -> None:
-        cwd = self.workspace(run).ensure_main(run["base_sha"])
-        plan = Plan.model_validate_json(run["plan"])
-        text = "\n".join([*plan.requirements, *(t.description for t in plan.tasks)])
-        pack = self._context(run, cwd, plan.summary, text)
-        prompt = prompts.design(run, pack, repo_map(cwd))
-        design: Design = (await self._ask_stage(run, "design", prompt, cwd, schema=Design, pack=pack)).data
-        self.artifact(run["id"], "design", "design.md", report.design_markdown(design))
-        self._go(run["id"], Stage.BUILD, design=design.model_dump_json())
+    async def run_checks(
+        self, run, cwd: Path, log_dir: Path, begin: Callable[[], None] = lambda: None
+    ) -> list[CheckResult]:
+        """`begin` is called once the checks have a place to run in."""
 
-    async def _stage_build(self, run) -> None:
-        run_id = run["id"]
-        self.workspace(run).ensure_main(run["base_sha"])
+        def cancelled() -> bool:
+            return self._cancelled(run["id"])
 
-        def ready() -> list[int]:
-            rows = self.db.all(
-                """SELECT id FROM tasks t WHERE run_id = ? AND status = 'pending' AND NOT EXISTS (
-                     SELECT 1 FROM task_dependencies d JOIN tasks p ON p.id = d.depends_on
-                     WHERE d.task_id = t.id AND p.status != 'done') ORDER BY id""",
-                run_id,
-            )
-            return [r["id"] for r in rows]
-
-        if not await run_graph(ready, lambda i: self._task(run, i), self.settings.max_coding_agents):
-            failed = self.db.all(
-                "SELECT key, summary FROM tasks WHERE run_id = ? AND status = 'failed'", run_id
-            )
-            raise Blocked("; ".join(f"task {t['key']} failed: {t['summary']}" for t in failed))
-        self._go(run_id, Stage.CHECK)
-
-    async def _task(self, run, task_id: int) -> bool:
-        run_id, ws = run["id"], self.workspace(run)
-        task = self.db.one("SELECT * FROM tasks WHERE id = ?", task_id)
-        cwd, sha = ws.create_task(task["key"])
-        self.db.update("tasks", task_id, status=TaskStatus.RUNNING, base_sha=sha)
-        try:
-            registry = self.registry_for(run)
-            agent, prompt, work, pack = self.task_work(run, task, cwd, registry)
-            done = await self.call(
-                run, registry, agent, prompt, cwd, work, task=task, pack=pack,
-                save_partial=lambda: self._save_partial(run_id, ws, task["key"], "rejected"),
-            )  # fmt: skip
-            result, engine = done.result, done.engine
-            ws.commit(
-                cwd,
-                task["agent"],
-                f"{task['title']}\n\nFORGE run {run_id}, task {task['key']}, engine {engine}",
-            )
-            ws.merge_task(task["key"])
-        except (Blocked, MergeConflict) as e:
-            if isinstance(e, MergeConflict):
-                patch = git(ws.repo, "diff", "--binary", sha, ws.task_branch(task["key"]))
-                self.artifact(run_id, "conflict", f"{task['key']}-conflict.patch", patch)
-            ws.drop_task(task["key"])
-            self.db.update("tasks", task_id, status=TaskStatus.FAILED, summary=str(e))
-            return False
-        self.db.update("tasks", task_id, status=TaskStatus.DONE, summary=result.summary)
-        ws.drop_task(task["key"])
-        self.note(run_id, "task", f"{task['key']} done ({engine})")
-        return True
-
-    def task_work(
-        self, run, task, cwd: Path, registry: Registry, agent_id: str | None = None
-    ) -> tuple[Agent, str, Work, ContextPack]:
-        """Everything about a task that goes into its prompt. It starts nothing."""
-        cfg, name = self.config(run), agent_id or task["agent"]
-        if (agent := registry.agents.get(name)) is None:
-            gone = "is turned off" if name in registry.all_agents else "does not exist"
-            raise Blocked(f"{name} {gone}. Turn it on with `forge agent enable {name}`, or add its file")
-        design = Design.model_validate_json(run["design"])
-        text = task["description"] + "\n" + design.interfaces
-        pack = self._context(run, cwd, task["title"], text, design.files, json.loads(task["acceptance"]))
-        writers = {a.id for a in registry.all_agents.values() if a.writes == "docs"}
-        docs_task = agent.writes == "code" and task["kind"] == "build" and any(
-            t.agent in writers for t in Plan.model_validate_json(run["plan"]).tasks
-        )  # fmt: skip
-        prompt = prompts.task(
-            run, task, cfg, pack, self._handoffs(run, task, agent), repo_map(cwd), agent, docs_task
-        )
-        needs = json.loads(task["capabilities"]) or list(agent.capabilities)
-        if task["kind"] == "fix" and agent.writes != "docs":
-            needs = list(dict.fromkeys([*needs, "qa.failure_analysis"]))
-        files = [i.path for i in pack.relevant_files] + [_path_in(f) for f in design.files]
-        said = "\n".join([task["title"], text, run["request"], run["notes"]])
-        work = Work(
-            kind=task["kind"], capabilities=needs, text=said, files=list(dict.fromkeys(filter(None, files))),
-            stack=project_stack(cfg, cwd),
-        )  # fmt: skip
-        return agent, prompt, work, pack
-
-    def preview(self, task, agent_id: str | None = None) -> Composed:
-        """What the task's next prompt would be. No engine starts, and nothing is recorded or changed."""
-        run = dict(self.row(task["run_id"]))
-        if not run["design"]:
-            empty = Design(overview="(not designed yet)", files=[], interfaces="", decisions=[])
-            run["design"] = empty.model_dump_json()
-        main = self.workspace(run).main
-        cwd = main if (main / ".git").exists() else Path(self.project(run)["path"])
-        project = run["project_id"]
-        registry = Registry.load(
-            self.settings, project=Path(self.project(run)["path"]), off=self.store.off(project)
-        )
-        agent, body, work, pack = self.task_work(run, task, cwd, registry, agent_id)
-        return self.compose(run, registry, agent, body, work, pack)
-
-    def _handoffs(self, run, task, agent: Agent) -> list[Handoff]:
-        """What finished tasks this one builds on left behind.
-
-        Whoever writes tests gets none: tests come from the requirements, not from what the developer says.
-        """
-        if agent.writes == "tests":
-            return []
-        rows = self.db.all(
-            """SELECT t.*, (SELECT changed_files FROM agent_runs a WHERE a.task_id = t.id AND a.status = 'succeeded'
-                            ORDER BY a.id DESC LIMIT 1) AS files
-               FROM task_dependencies d JOIN tasks t ON t.id = d.depends_on
-               WHERE d.task_id = ? AND t.status = 'done' ORDER BY t.id""",
-            task["id"],
-        )
-        return [
-            handoff_from(
-                objective=t["title"], changed_files=json.loads(t["files"] or "[]"), summary=t["summary"], checks=[]
-            )
-            for t in rows
-        ]  # fmt: skip
-
-    async def _stage_check(self, run) -> None:
-        run_id, ws, cfg = run["id"], self.workspace(run), self.config(run)
-        cwd = ws.ensure_main(run["base_sha"])
-        self.note(run_id, "check", "running checks: " + ", ".join(c.name for c in cfg.checks))
-        log_dir = self.run_dir(run_id) / f"checks-{secrets.token_hex(2)}"
-        results = await self._checks(run, cwd, log_dir)
-        ws.reset(cwd)  # a check must not change what gets delivered
-        self._stop_if_cancelled(run_id)
-        self.artifact(run_id, "checks", "checks.json", json.dumps([asdict(r) for r in results], indent=2))
-        failed = [r for r in results if not r.passed]
-        self.note(
-            run_id, "check", "; ".join(f"{r.name} {'passed' if r.passed else 'FAILED'}" for r in results)
-        )
-        if not failed:
-            return self._go(run_id, Stage.REVIEW)
-        self._need_programs(failed)
-        self._check_fix_budget(run, f"checks still failing: {', '.join(r.name for r in failed)}")
-        pack = self._context(run, cwd, "Failed checks", "\n".join(r.detail for r in failed))
-        prompt = prompts.triage(run, cfg, failed, pack)
-        t: Triage = (await self._ask_stage(run, "triage", prompt, cwd, schema=Triage, pack=pack)).data
-        if t.environment_problem:
-            raise Blocked(f"checks fail because of the environment, not the code: {t.cause}")
-        fixes = {
-            self._fixer(run, "code"): t.code_instructions, self._fixer(run, "tests"): t.test_instructions,
-        }  # fmt: skip
-        output = "\n\n".join(f"## {r.name}\n{r.detail[-3000:]}" for r in failed)
-        fixes = {
-            a: f"Cause: {t.cause}\n\n{text}\n\nCheck output:\n{output}"
-            for a, text in fixes.items()
-            if text.strip()
-        }
-        if not fixes:
-            raise Blocked(f"checks fail and no fix was identified: {t.cause}")
-        self._start_fixes(run, fixes)
-
-    async def _stage_review(self, run) -> None:
-        run_id, ws = run["id"], self.workspace(run)
-        cwd = ws.ensure_main(run["base_sha"])
-        coders = [a.id for a in self.registry.all_agents.values() if a.writes == "code"]
-        authors = {
-            r["engine"]
-            for r in self.db.all(
-                f"""SELECT DISTINCT engine FROM agent_runs WHERE run_id = ? AND task_id IS NOT NULL
-                    AND status = 'succeeded' AND agent IN ({",".join("?" * len(coders))})""",
-                run_id, *coders,
-            )
-        }  # fmt: skip
-        write_context(cwd, "changes.diff", ws.diff(run["base_sha"]))
-        checks = self.checks(run_id)
-        done = await self._ask_stage(
-            run, "review", prompts.review(run, checks), cwd, schema=Review, avoid=authors
-        )
-        review, engine = done.data, done.engine
-        criteria = Plan.model_validate_json(run["plan"]).acceptance_criteria
-        cfg = self.config(run)
-        passed = {c.name for c in checks if c.passed}
-        commands = [" ".join(c.command) for c in cfg.setup + cfg.checks if c.name in passed]
-        proven = [c for c in review.criteria_not_met if proven_by_checks(c, criteria, commands)]
-        review.criteria_met += proven
-        review.criteria_not_met = [c for c in review.criteria_not_met if c not in proven]
-        gates = [
-            check_tests(checks),
-            check_acceptance(criteria, review.criteria_met, review.criteria_not_met),
-        ]
-        record = review.model_dump() | {
-            "engine": engine, "independent": engine not in authors,
-            "gates": [g.model_dump(mode="json") for g in gates],
-        }  # fmt: skip
-        self.db.update("workflow_runs", run_id, review=json.dumps(record))
-        serious = [f for f in review.findings if f.severity != "minor"]
-        serious += [
-            Finding(
-                severity="major",
-                area="code",
-                file="-",
-                issue=f"Not met: {c}",
-                suggestion="Meet this criterion",
-            )
-            for c in review.criteria_not_met
-        ]
-        self.note(
-            run_id,
-            "review",
-            f"review by {engine}: {len(serious)} serious, {len(review.findings)} findings in all",
-        )
-        if not serious:
-            return self._go(run_id, Stage.REPORT)
-        self._check_fix_budget(
-            run, f"review still reports {len(serious)} serious problems: {serious[0].issue}"
-        )
-        owner = {area: self._fixer(run, area) for area in {f.area for f in serious}}
-        fixes: dict[str, str] = {}
-        for f in serious:
-            line = f"- [{f.severity}] {f.file}: {f.issue}\n  Suggestion: {f.suggestion}\n"
-            fixes[owner[f.area]] = fixes.get(owner[f.area], "An independent reviewer found:\n") + line
-        self._start_fixes(run, fixes)
-
-    async def _stage_revise(self, run) -> None:
-        cwd = self.workspace(run).ensure_main(run["base_sha"])
-        prompt = prompts.revise(run, self.config(run))
-        r: Revision = (await self._ask_stage(run, "revise", prompt, cwd, schema=Revision)).data
-        fixes = {
-            "code": r.code_instructions,
-            "tests": r.test_instructions,
-            "docs": r.docs_instructions,
-        }
-        fixes = {self._fixer(run, area): text for area, text in fixes.items() if text.strip()}
-        if not fixes:
-            raise Blocked("no change was identified for your feedback; cancel this run or start a new one")
-        self._start_fixes(run, fixes)
-
-    async def _stage_report(self, run) -> None:
-        text = report.final_markdown(self.db, run, self.workspace(run), self.checks(run["id"]))
-        path = self.artifact(run["id"], "report", "report.md", text)
-        self._go(run["id"], Stage.DELIVERY)
-        self._ask(run["id"], "delivery", f"work is ready on branch forge/{run['id']}; report: {path}")
-
-    async def _stage_delivery(self, run) -> None:
-        # Only reached if FORGE stopped between saving the stage and asking for approval.
-        self._go(run["id"], Stage.REPORT)
-
-    # ---- fix rounds --------------------------------------------------------------------------
+        async with self.guard.slot(
+            "heavy", None, lambda m: self.note(run["id"], "queue", m), cancelled
+        ) as granted:
+            if not granted:
+                raise Cancelled
+            begin()
+            return await run_checks(self.config(run), cwd, log_dir, cancelled)
 
     def checks(self, run_id: str, name: str = "checks.json") -> list[CheckResult]:
         path = self.run_dir(run_id) / name
         return [CheckResult(**r) for r in json.loads(path.read_text("utf-8"))] if path.exists() else []
 
-    def _fixer(self, run, area: str) -> str:
-        """Who repairs code, tests or docs: the agent that wrote them, if only one did."""
-        rows = self.db.all("SELECT DISTINCT agent FROM tasks WHERE run_id = ? AND kind = 'build'", run["id"])
-        writers = {a.id for a in self.registry.agents.values() if a.writes == area}
-        used = {r["agent"] for r in rows} & writers
-        if len(used) == 1:
-            return used.pop()
-        needs, usual = FIXERS[area]
-        stack = project_stack(self.config(run), self.workspace(run).main)
-        return self._agent_for(self.registry, needs, usual, writes=area, stack=stack).id
-
-    def _check_fix_budget(self, run, problem: str) -> None:
-        if run["fix_round"] >= self.settings.max_fix_rounds:
+    def need_programs(self, results: list[CheckResult]) -> None:
+        if missing := [r for r in results if r.missing]:
+            names = "; ".join(f"{r.name}: {r.detail}" for r in missing)
             raise Blocked(
-                f"{problem} after {run['fix_round']} fix rounds. `forge resume --more-fixes` allows more"
-            )
-
-    def _start_fixes(self, run, fixes: dict[str, str]) -> None:
-        with self.db.tx():
-            self._add_fixes(run, fixes)
-            self._go(run["id"], Stage.BUILD, fix_round=run["fix_round"] + 1)
-        self.note(run["id"], "fix", f"fix round {run['fix_round'] + 1}: {', '.join(fixes)}")
-
-    def _add_fixes(self, run, fixes: dict[str, str]) -> None:
-        n = self.db.one("SELECT COUNT(*) FROM tasks WHERE run_id = ? AND kind = 'fix'", run["id"])[0]
-        for i, (agent, text) in enumerate(fixes.items(), n + 1):
-            self.db.insert(
-                "tasks", run_id=run["id"], key=f"fix-{i}", kind="fix", title=f"Fix {i} ({agent})", description=text,
-                agent=agent, acceptance="[]", status=TaskStatus.PENDING,
+                f"a check cannot start on this PC ({names}). Install the program, or correct the command in the "
+                "project settings, then resume", ErrorCategory.MISSING_BINARY
             )  # fmt: skip
 
+    def over_fix_budget(self, run, problem: str) -> str:
+        """Why no further fix round may start, or nothing if one may."""
+        if run["fix_round"] < self.settings.max_fix_rounds:
+            return ""
+        return f"{problem} after {run['fix_round']} fix rounds. `forge resume --more-fixes` allows more"
 
-def _path_in(text: str) -> str:
-    """The path at the start of a design's file entry, such as "src/app.py: the routes"."""
-    found = re.match(r"[\s`*-]*([\w./\\@+\[\]-]*[\w\]])", text)
-    return found[1].replace("\\", "/") if found and re.search(r"[./\\]", found[1]) else ""
+
+def _name(task) -> str:
+    return f"task {task['key']}" if task["kind"] in WORK else f'the step "{task["title"]}"'
 
 
 def drive(orc: Orchestrator, run_id: str) -> str:

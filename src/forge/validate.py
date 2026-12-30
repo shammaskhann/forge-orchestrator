@@ -5,14 +5,17 @@ Every gate errs towards passing when unsure, because a false alarm costs a whole
 
 import re
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 from pydantic import BaseModel, ValidationError
 
 from .checks import CheckResult
 from .config import Paths
+from .context import redact
 from .contract import ChangedFile, ErrorCategory, ExecutionResult, Gate, GateResult, ResultStatus
-from .workspace import git, violations
+from .graph import overlap
+from .workspace import PROTECTED, Workspace, git, matches, violations
 
 # An empty file of one of these kinds is not work. Other kinds (.gitkeep, py.typed) are often empty on purpose.
 MUST_HAVE_CONTENT = {
@@ -219,3 +222,43 @@ def proven_by_checks(unmet: str, criteria: list[str], passed: list[str]) -> bool
     return any(
         plain(c) in simple and re.match(re.escape(plain(c)) + r"(?!\w)", plain(unmet)) for c in criteria
     )
+
+
+BIG_CHANGE = 3000  # added or removed lines, above which the reviewer is told
+
+
+@dataclass(frozen=True)
+class ChangeGate:
+    """A verdict on the whole change of a run. None means a person or the reviewer has to judge it."""
+
+    kind: str  # diff or security
+    name: str
+    passed: bool | None
+    detail: str = ""
+
+
+def check_change(ws: Workspace, base_sha: str, paths: Paths, planned: list[str]) -> list[ChangeGate]:
+    """Look at everything the run changed. Each attempt was already held to its role; this is the sum."""
+    files = [f for f in git(ws.main, "diff", "--name-only", "-z", base_sha, "HEAD").split("\0") if f]
+    bad = [f for f in files if matches(f, PROTECTED + paths.protected)]
+    gates = [ChangeGate("diff", "protected files", not bad, ", ".join(bad))]
+    counts = [line.split("\t")[:2] for line in ws.diff(base_sha, "--numstat").splitlines()]
+    lines = sum(int(n) for pair in counts for n in pair if n.isdigit())
+    big = f"{lines} lines in {len(files)} files" if lines > BIG_CHANGE else ""
+    gates.append(ChangeGate("diff", "size of the change", None if big else True, big))
+    if planned:
+        # Planners guess files, so this informs the reviewer instead of failing work that is otherwise right.
+        extra = [f for f in files if not overlap([f], planned)]
+        gates.append(
+            ChangeGate("diff", "files the plan did not name", None if extra else True, ", ".join(extra))
+        )
+    patch = ws.diff(base_sha, "--unified=0")
+    found, name = set(), ""
+    for line in patch.splitlines():
+        if line.startswith("+++ "):
+            name = line[6:]
+        elif line.startswith("+") and redact(line) != line:
+            found.add(name)
+    detail = f"text that looks like a credential was added in {', '.join(sorted(found))}" if found else ""
+    gates.append(ChangeGate("security", "credentials in the change", None if found else True, detail))
+    return gates

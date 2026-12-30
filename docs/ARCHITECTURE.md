@@ -3,16 +3,27 @@
 FORGE code owns the workflow. Models only fill in steps, and every answer is checked before it counts.
 
 ```
-plan -> [approve] -> design -> build -> check -> review -> report -> [approve]
-                                 ^        |        |
-                                 +-- fix -+--------+   at most 2 rounds
+request -> plan -> [approve] -> design -+-> task --+-> check -> review -> report -> [approve]
+                                        +-> task --+     |         |
+                                        +-> task --+     +- fail --+--> new version of the graph:
+                                                                        triage, fixes, check, review, report
 ```
+
+Everything after the approval is one stored graph of tasks. The planner proposes only the work itself; FORGE adds the
+design, the checks, the review and the report, so no plan can leave them out.
 
 | Module | Job |
 |---|---|
-| `engine.py` | The state machine, retries, approvals, crash recovery |
+| `engine.py` | Runs workflows: decisions of the user, the main loop, recovery, calling an agent |
+| `state.py` | The only place that changes a state: legal moves, leases, approvals, gates, the audit trail |
+| `models.py` | States and their legal moves; the answers agents must give |
+| `graph.py` | The task graph as plain data: is it valid, which tasks can start, could two change the same file |
+| `graph_store.py` | The graph as it is stored: its versions, its tasks, what is still unanswered |
+| `plans.py` | Turn a plan into a graph and grow it when work must be redone; the plan as a file to edit |
+| `steps.py` | What each kind of task does |
+| `summary.py` | Progress, blockers, attempts, approvals and tokens of one run |
 | `db.py` | SQLite, the only record of state |
-| `scheduler.py` | Task order, agent limit, memory gate |
+| `scheduler.py` | Which of the ready tasks start now; limits on slots, engines, memory, CPU and disk |
 | `contract.py` | The versioned request, result and event types between FORGE and every engine |
 | `execution.py` | One piece of agent work from request to accepted result; joins everything below |
 | `context.py`, `envelope.py` | Choose what an agent is sent, keep secrets out, write the task and the handoff |
@@ -21,6 +32,7 @@ plan -> [approve] -> design -> build -> check -> review -> report -> [approve]
 | `validate.py` | Gates G1 to G6: process, format, scope, evidence, tests, acceptance |
 | `telemetry.py` | Every attempt's events, usage, gates and decisions in SQLite |
 | `bench.py`, `benchmark/` | Fixed tasks for comparing engines; see [BENCHMARK.md](BENCHMARK.md) |
+| `bench_workflow.py` | Fixed workflows on a scripted engine, to measure the orchestration itself |
 | `adapters/` | One file per engine: build the command, read the answer |
 | `process.py` | Run a child process with timeout, cancel, watchdog, full-tree kill and a trimmed environment |
 | `workspace.py` | Worktrees, path rules, commits, merges |
@@ -44,6 +56,45 @@ plan -> [approve] -> design -> build -> check -> review -> report -> [approve]
 - The reviewer comes from a different engine than the author when one is available. The report says if not.
 - When you reject a delivery, your reason overrides the plan for every later agent, the reviewer included.
 - A run is "delivered" only after checks pass, no serious finding is open and you approve.
+
+## The workflow
+
+**States.** A run is `draft`, `running`, `waiting` (for you), `ready` (approved, not started), `paused`, `blocked`,
+`delivered`, `failed` or `cancelled`. A task goes `pending`, `ready`, `queued`, `running`, `validating`, `succeeded`; or
+to `waiting_approval`, `retry_wait`, `blocked`, `failed`, `skipped` or `cancelled`. `models.py` lists every legal move
+and `state.py` refuses all others. Final states stay final; only an explicit recovery by you takes a failed run or task
+out of one, and it is recorded.
+
+**One transaction per step.** A change of state, the lease, the results of the step and the event are written together. A
+crash leaves all of it or none. A step that expected another state than the stored one is refused, so two processes
+cannot both start a task.
+
+**Leases.** A running task has a lease that names its attempt and process, and is renewed while FORGE lives. A result
+counts only from the attempt that holds the lease.
+
+**Versions.** An approved graph is never edited. Your edit of the plan, a fix round and a rejected delivery each make a
+new version in `workflow_revisions`: tasks that had not started become `skipped`, new ones are added. FORGE adds versions
+by itself only within `max_fix_rounds`.
+
+**Dependencies.** A task starts when the tasks it needs have `succeeded`. The other condition, `finished`, also accepts a
+failure: triage uses it on failed checks, and so does everything behind a task the plan calls optional.
+
+**Which task first.** The longest chain of waiting work, then priority, then age. A task passed over three times goes
+first. Two tasks that write in the same role and could touch the same file never run together; a code task that names no
+files counts as touching all of them. FORGE's own steps run alone. A second launch also waits while the PC is busy.
+
+**Approvals.** Besides the plan and the delivery, a task can need one: when the plan calls its risk high or you add
+`approval:` to it. The request says what will happen, why, to which files and at what risk. A refused task never runs
+unless you ask to be asked again (`forge task retry`).
+
+**Gates on the whole change.** The check step records build, test, diff and security gates. Protected files fail it.
+A very large change, files the plan did not name, and text that looks like a credential do not: FORGE cannot tell whether
+they are wrong, so it tells the reviewer.
+
+**Limits.** `max_coding_agents` (1), `max_light_workers` (1), `max_heavy_checks` (1), `max_parallel_tasks` (same as
+`max_coding_agents`), `max_cpu_percent`, `min_free_mb`, `min_free_disk_mb`, `max_processes`, `engines.<name>.max_processes`,
+and `max_parallel_runs` in an agent file. With 16 GB, start with `max_parallel_tasks: 2`: one agent that writes code and
+one that writes tests or docs.
 
 ## One attempt
 
@@ -106,8 +157,10 @@ counts from the next prompt.
 
 ## After a crash
 
-`forge resume` stops any agent left running, merges work that was already committed, saves the interrupted
-attempt as a patch, and retries that task only.
+`forge resume` stops any agent or check left running, merges work that was already committed, saves the interrupted
+attempt as a patch, marks it `interrupted` and retries that task only.
+
+Runs from before milestone 4 have no graph. When you continue one, FORGE builds it with the finished steps marked as done.
 
 If the run stopped because a fix for failed checks could not be made, resuming drops that fix and runs the checks
 again with the commands registered now. The cause may be gone, and repeating the same instructions would not help.
@@ -125,9 +178,17 @@ again with the commands registered now. The cause may be gone, and repeating the
 | `config/agents/`, `skills/qa/`, `forge.project.yaml` (milestone 3) | `agents/`, `skills/quality/`, `forge.yaml` | They existed already; a second set would have to be kept in step |
 | `policies/default.yaml` | Limits in code, narrowed by agent files | A file that could loosen them would be a way around them |
 | `shell: [approved_build_commands]` | `shell: true` is an error | No agent has a shell; FORGE runs the checks |
-| `max_parallel_runs` per agent | One setting, `max_coding_agents` | Memory is the limit on this PC, whichever agent runs |
 | Task first in the prompt, then role and skills | Role, rules and skills first | Prompts of one agent then start the same, which engines cache |
 | Send repeated instructions by id or hash | Sent as text; ids and hashes are recorded | Each engine call is a new session, so it cannot look up an earlier one |
+| Tables `workflows`, `task_runs`, `workflow_events`, `task_artifacts` (milestone 4) | `workflow_runs`, `agent_runs`, `events`, `artifacts`, extended | They existed; a second set would be a second truth |
+| `quality_gate_results` as a table | A view over `gate_results` and the gates stored with each attempt | One place for each fact |
+| States WAITING_APPROVAL, COMPLETED | `waiting`, `delivered` | Same meaning; old runs and the app window use these names |
+| A VALIDATING state for workflows | The event `plan_validated` | Validation takes milliseconds, inside the transaction that saves the plan |
+| An `agent_run` for every running task | FORGE's own steps (checks, report) have a lease and gate results only | No agent ran, and a made-up attempt would distort the engine figures |
+| Cooperative cancellation, then force | FORGE stops scheduling at once, saves the partial work, then ends the engine's processes | Engines are separate programs that offer no polite stop on Windows |
+| One coding agent plus one light task from the start | One agent at a time; two is a setting | 8 GB instead of 16 GB |
+| Ask for approval when a gate keeps failing | The run stops as `blocked`; `--more-fixes` is the approval | The same decision with fewer steps |
+| Files outside a task's declared scope fail the diff gate | They are reported to the reviewer | Planners guess file names; roles and protected files stay strict |
 | Skill summaries sent before full text | Skills left out are not mentioned to the agent | It could not open them, so a summary would only cost tokens |
 
 ## Adding an engine

@@ -13,7 +13,7 @@ from pathlib import Path
 
 from .config import Paths
 from .contract import ContextItem, ContextPack, ContextReference, Handoff, sha256
-from .workspace import _match, git
+from .workspace import git, matches
 
 REDACTED = "[redacted]"
 
@@ -113,7 +113,7 @@ def is_secret_path(path: str | os.PathLike) -> bool:
         return True
     if name.endswith((".example", ".sample", ".template")):
         return False
-    return _match(name, _SECRET_NAMES)
+    return matches(name, _SECRET_NAMES)
 
 
 def estimate_tokens(text: str) -> int:
@@ -142,7 +142,7 @@ _RULE_FILES = ["claude.md", "agents.md", "contributing.md", "readme.md", "readme
 
 def _usable(path: str) -> bool:
     *dirs, name = path.lower().split("/")
-    return not _SKIP_DIRS.intersection(dirs) and not _match(name, _SKIP_NAMES)
+    return not _SKIP_DIRS.intersection(dirs) and not matches(name, _SKIP_NAMES)
 
 
 @dataclass
@@ -404,7 +404,7 @@ class ContextPackager:
             read = texts[c.path] = self._read(c.path)
             yield (self._render(c, *read) if read else None), c.group
 
-        tests = [f for f in files if _match(f, self.paths.tests)]
+        tests = [f for f in files if matches(f, self.paths.tests)]
         for c in direct:
             names = _test_names(c.path)
             for test in [t for t in tests if t not in chosen and t.rsplit("/", 1)[-1] in names][:3]:
@@ -428,7 +428,7 @@ class ContextPackager:
         found: dict[str, _Candidate] = {}
 
         def add(path: str, reason: str) -> None:
-            group = "tests" if _match(path, self.paths.tests) else "relevant_files"
+            group = "tests" if matches(path, self.paths.tests) else "relevant_files"
             found.setdefault(path, _Candidate(path, reason, group, tuple(symbols)))
 
         known = set(files)

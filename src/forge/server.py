@@ -24,7 +24,9 @@ from .config import home, load_settings
 from .db import DB
 from .doctor import engine_status
 from .engine import ForgeError, Orchestrator
+from .models import Status
 from .registry import RegistryError
+from .state import IllegalTransition
 from .workspace import GitError
 
 UI = Path(__file__).parent / "ui"
@@ -129,40 +131,53 @@ class App:
             raise ForgeError("that project is not registered")
         return row
 
-    def _free(self, orc: Orchestrator) -> None:
-        if active := orc.active():
+    def _free(self, orc: Orchestrator, run_id: str | None = None) -> None:
+        """Refuse while FORGE works on another run than this one."""
+        if (active := orc.active()) and active != run_id:
             raise ForgeError(f"FORGE is still working on run {active}. It runs one at a time.")
 
     def _act(self, orc: Orchestrator, run_id: str, action: str, body: dict):
         text = str(body.get("text", "")).strip()
+        task = str(body["task"]) if body.get("task") else None
         if action == "cancel":
             return {"message": orc.cancel(run_id)}
+        if action == "pause":
+            return {"message": orc.pause(run_id)}
         merge = action == "merge"
         if not (merge or action == "accept"):  # accepting needs no worker
-            self._free(orc)
+            self._free(orc, run_id)
         if action in ("approve", "reject"):
-            if orc.pending(run_id) is None:
+            asked = orc.pending(run_id, task)
+            if asked is None:
                 raise ForgeError("this run is not waiting for a decision")
             if action == "reject" and not text:
-                raise ForgeError("say what should change")
-            orc.attach(run_id, _files(body))
-        if action == "approve":
-            if orc.pending(run_id)["kind"] == "delivery":
+                raise ForgeError("say what should change" if asked["kind"] != "task" else "say why not")
+            if action == "approve" and asked["kind"] == "delivery":
                 raise ForgeError("choose whether to merge this delivery")
-            orc.approve(run_id, text)
+            orc.attach(run_id, _files(body))
+            if action == "approve":
+                go_on = orc.approve(run_id, text, task=task)
+            else:
+                go_on = orc.reject(run_id, text, task)
         elif merge or action == "accept":
             pending = orc.pending(run_id)
             if pending is None or pending["kind"] != "delivery":
                 raise ForgeError("this run has nothing to deliver yet")
             orc.approve(run_id, text, merge)
             return {}
-        elif action == "reject":
-            orc.reject(run_id, text)
         elif action == "resume":
             orc.prepare_resume(run_id, bool(body.get("more_fixes")))
+            go_on = True
+        elif action == "retry":
+            if task is None:
+                raise ForgeError("say which task to try again")
+            orc.retry_task(run_id, task)
+            go_on = True
         else:
             raise LookupError
-        self.launch(run_id)
+        # A worker already on this run picks the decision up itself, and a paused run needs none.
+        if go_on and orc.row(run_id)["status"] == Status.RUNNING:
+            self.launch(run_id)
         return {}
 
 
@@ -264,7 +279,7 @@ class Handler(BaseHTTPRequestHandler):
         except ValidationError as e:
             problems = "; ".join(f"{'.'.join(map(str, x['loc']))}: {x['msg']}" for x in e.errors()[:5])
             self._json(400, {"error": problems})
-        except (ForgeError, GitError, RegistryError) as e:
+        except (ForgeError, IllegalTransition, GitError, RegistryError) as e:
             self._json(409, {"error": str(e)})
         except (ValueError, TypeError, AttributeError) as e:
             self._json(400, {"error": f"bad request: {e}"})

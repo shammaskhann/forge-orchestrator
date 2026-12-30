@@ -1,5 +1,6 @@
 """Workflow states and the structured answers agents must return."""
 
+from collections.abc import Callable
 from enum import StrEnum
 from typing import ClassVar, Literal
 
@@ -166,30 +167,31 @@ class Plan(Answer):
     )
     tasks: list[PlanTask] = Field(min_length=1, max_length=12)
 
+    # Set by plan_model: says what is wrong with the graph the plan would become.
+    problems: ClassVar[Callable[["Plan"], list[str]] | None] = None
+
     @model_validator(mode="after")
     def _graph(self):
-        keys = [t.key for t in self.tasks]
-        if len(set(keys)) != len(keys):
-            raise ValueError("task keys must be unique")
-        for t in self.tasks:
-            if unknown := set(t.depends_on) - set(keys):
-                raise ValueError(f"task {t.key} depends on unknown tasks {sorted(unknown)}")
         if self.testers and not self.testers & {t.agent for t in self.tasks}:
             raise ValueError(f"the plan needs at least one {' or '.join(sorted(self.testers))} task")
-        done: set[str] = set()
-        while len(done) < len(keys):
-            ready = {t.key for t in self.tasks if t.key not in done and set(t.depends_on) <= done}
-            if not ready:
-                raise ValueError("task dependencies contain a cycle")
-            done |= ready
+        if self.problems and (found := type(self).problems(self)):
+            raise ValueError("; ".join(found[:8]))
         return self
 
 
-def plan_model(writers: dict[str, str], capabilities: list[str]) -> type[Plan]:
-    """The plan a model must return when these agents (id -> what it writes) can be given tasks."""
+def plan_model(
+    writers: dict[str, str],
+    capabilities: list[str],
+    problems: Callable[[Plan], list[str]] | None = None,
+    base: type[AskedTask] = AskedTask,
+) -> type[Plan]:
+    """The plan that must be returned when these agents (id -> what it writes) can be given tasks.
+
+    `base` is what a task may hold: a user who edits the plan can set more than the planner.
+    """
     task = create_model(
         "PlanTask",
-        __base__=AskedTask,
+        __base__=base,
         agent=(Literal[tuple(sorted(writers))], ...),
         capabilities=(
             list[Literal[tuple(capabilities)]] if capabilities else list[str],
@@ -198,6 +200,7 @@ def plan_model(writers: dict[str, str], capabilities: list[str]) -> type[Plan]:
     )
     model = create_model("Plan", __base__=Plan, tasks=(list[task], Field(min_length=1, max_length=12)))
     model.testers = frozenset(a for a, writes in writers.items() if writes == "tests")
+    model.problems = staticmethod(problems) if problems else None
     return model
 
 

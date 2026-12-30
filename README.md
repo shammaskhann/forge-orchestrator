@@ -76,14 +76,35 @@ FORGE uses the project's own wrapper. If a program is missing altogether, the ru
 | `forge context preview --task <run>/<task>` | Exactly what an agent would be sent, without calling a model |
 | `forge project validate [name]` | Check a project's `forge.yaml` and its own skills |
 | `forge registry doctor`, `forge registry events` | Check all definitions; see what changed and when |
-| `forge bench --selection` | Measure skill selection. Uses no quota |
+| `forge bench --selection`, `forge bench --workflows` | Measure skill selection, or the orchestration itself. Uses no quota |
+
+### Step by step
+
+`forge run` does all of this in one go. Use these to look at and change the plan first, or to stop in between:
+
+| Command | Purpose |
+|---|---|
+| `forge workflow create --project <name> --request "..."` | Save a request; nothing starts |
+| `forge workflow plan <run>` | Make the plan, or show it. `--save plan.yaml` writes it to a file, `--from plan.yaml` hands back your version |
+| `forge workflow validate <run>` | Check the plan: unknown agents, circular dependencies, tasks that touch the same files |
+| `forge workflow approve-plan <run>`, `start <run>` | Approve without starting; start later |
+| `forge workflow status <run>` | Progress, what is stuck and why, open approvals, tokens. `--json` for scripts |
+| `forge workflow inspect <run>`, `events <run>` | Every task and version of the plan; the full record of what happened |
+| `forge workflow pause <run>`, `resume <run>` | Let running tasks finish, then stop; carry on |
+| `forge workflow approve <run>`, `reject <run>` | Decide what the run asks. A question about one task needs `--task <key>` |
+| `forge task retry <run>/<task>` | Try a failed task again, or be asked again about one you refused |
+
+In a plan file you can give a task `approval: "why"` to be asked before it starts, `optional: true` if the work can be
+delivered without it, and `priority`, `files`, `timeout_minutes` or `max_attempts`. FORGE asks by itself before a task the
+planner calls high risk.
 
 ## Settings
 
 Optional, in `~/.forge/config.yaml`:
 
 ```yaml
-max_coding_agents: 1       # raise to 2 with 16 GB of RAM
+max_coding_agents: 1       # agents that write code at the same time
+max_parallel_tasks: 1      # agents of any kind; 2 adds a test or docs writer, if you have 16 GB of RAM
 min_free_mb: 1000          # an agent waits until this much memory is free
 max_fix_rounds: 2
 engines:

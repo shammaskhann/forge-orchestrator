@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import psutil
 import pytest
-from conftest import GOOD
+from conftest import GOOD, plan, task
 
 from forge import projects
 from forge import server as server_module
@@ -385,3 +385,91 @@ def test_attempts_from_before_this_milestone_still_show(env, client):
     assert old["tokens"] == {"in": 7, "out": None, "cached": 3, "estimated": False}
     assert client("state")[1]["plan_usage"] == {"five_hour": 0.5, "seven_day": 0.1}
     assert client(f"run/{run_id}/metrics")[1]["overall"]["tokens"]["cached_tokens"]["total"] == 3
+
+
+# ---- the task graph in the window
+
+
+def test_a_task_waits_for_approval_is_refused_and_tried_again(env, client):
+    env.script(cto=[plan(task("api", "backend-dev", risk="high"), task("tests", "test-engineer"))])
+    run_id = env.start()
+    run = f"run/{run_id}"
+    assert env.drive(run_id) == "waiting"
+    assert client(f"{run}/pause", {})[0] == 409  # nothing is running
+    assert client(f"{run}/approve", {})[0] == 200
+    assert client.server.launched == [run_id]
+    assert work(env, client) == "waiting", env.said
+    detail = client(run)[1]
+    assert detail["waiting_for"] == "task" and detail["approvals_waiting"] == 1
+    assert detail["ask"]["kind"] == "task" and detail["ask"]["task"] == "api"
+    assert detail["ask"]["risk"] == "high" and detail["ask"]["reason"]
+    tasks = {t["key"]: t for t in detail["tasks"]}
+    assert tasks["_design"]["step"] and not tasks["api"]["step"]
+    assert tasks["_design"]["status"] == "succeeded" and tasks["_design"]["tries"] == 1
+    assert tasks["api"]["status"] == "waiting_approval" and not tasks["api"]["can_retry"]
+    assert tasks["_check-1"]["reason"].startswith("waits for") and "_" not in tasks["_check-1"]["reason"]
+    assert {n["condition"] for n in tasks["_check-1"]["needs"]} == {"succeeded"}
+    # the audit trail is not part of the conversation
+    assert all(t["kind"] != "audit" for t in detail["timeline"])
+    asked = [(t["ask"], t["task"], t["decision"]) for t in detail["timeline"] if t["kind"] == "approval"]
+    assert asked == [("plan", None, "approved"), ("task", "api", "pending")]
+
+    assert client(f"{run}/reject", {"task": "api"})[0] == 409  # a reason is required
+    assert client(f"{run}/approve", {"task": "tests"})[0] == 409
+    assert client(f"{run}/reject", {"task": "api", "text": "not now"})[0] == 200
+    assert work(env, client) == "blocked", env.said
+    detail = client(run)[1]
+    api = next(t for t in detail["tasks"] if t["key"] == "api")
+    assert api["status"] == "blocked" and api["can_retry"] and "not now" in api["reason"]
+    assert client(f"{run}/retry", {})[0] == 409
+    assert client(f"{run}/retry", {"task": "_design"})[0] == 409
+    before = len(client.server.launched)
+    assert client(f"{run}/retry", {"task": "api"}) == (200, {})
+    assert len(client.server.launched) == before + 1
+    assert work(env, client) == "waiting"
+    detail = client(run)[1]
+    assert detail["approvals_waiting"] == 1
+    decisions = [t["decision"] for t in detail["timeline"] if t.get("ask") == "task"]
+    assert decisions == ["rejected", "pending"]
+
+
+def test_decisions_while_a_worker_is_on_the_run(env, client, monkeypatch):
+    run_id = env.start()
+    env.db.run("UPDATE workflow_runs SET status='running' WHERE id=?", run_id)
+    env.orc().state.ask(run_id, "task", action="a")  # an approval with no message, as far as the page cares
+    monkeypatch.setattr("forge.engine.Orchestrator.active", lambda self: run_id)
+    monkeypatch.setattr("forge.engine.Orchestrator._working", lambda self, run: True)
+    assert client(f"run/{run_id}/pause", {})[0] == 200
+    assert client(f"run/{run_id}")[1]["pausing"] is True
+    assert client(f"run/{run_id}/resume", {})[0] == 409
+    monkeypatch.setattr("forge.engine.Orchestrator.active", lambda self: "another")
+    assert client(f"run/{run_id}/reject", {"text": "no"})[0] == 409
+    assert client.server.launched == []
+
+
+def test_a_paused_run_resumes(env, client):
+    run_id = env.start()
+    env.db.run("UPDATE workflow_runs SET status='running' WHERE id=?", run_id)
+    assert client(f"run/{run_id}/pause", {}) == (200, {"message": "paused"})
+    assert client(f"run/{run_id}")[1]["status"] == "paused"
+    assert client.server.launched == []
+    assert client(f"run/{run_id}/resume", {})[0] == 200
+    assert client.server.launched == [run_id]
+
+
+def test_an_edited_plan_and_old_approvals_pair_with_their_messages(env, client):
+    env.script()
+    run_id = env.start()
+    assert env.drive(run_id) == "waiting"
+    edited = env.orc().plan(run_id).model_dump(mode="json")
+    edited["summary"] = "mine"
+    env.orc().edit_plan(run_id, edited)
+    asked = [t for t in client(f"run/{run_id}")[1]["timeline"] if t["kind"] == "approval"]
+    assert [t["decision"] for t in asked] == ["cancelled", "pending"]
+    assert asked[1]["request"]["reason"] == "mine"
+    # before the audit trail: no typed events and an empty payload
+    env.db.run("DELETE FROM events WHERE run_id=? AND type IS NOT NULL", run_id)
+    env.db.run("UPDATE approvals SET payload='{}' WHERE run_id=?", run_id)
+    detail = client(f"run/{run_id}")[1]
+    assert [t["decision"] for t in detail["timeline"] if t["kind"] == "approval"] == ["cancelled", "pending"]
+    assert detail["ask"] == {"kind": "plan", "task": None, "title": None}

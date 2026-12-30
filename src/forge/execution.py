@@ -6,6 +6,7 @@ Workflow code says what it wants done; it never sees how a particular engine was
 
 import asyncio
 import json
+import random
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -38,6 +39,7 @@ from .contract import (
 from .db import DB
 from .definitions import Composed
 from .envelope import repair_prompt
+from .models import TaskStatus
 from .policy import Action, Decision, decide, retryable
 from .registry import Agent
 from .router import Router
@@ -53,6 +55,10 @@ class ForgeError(RuntimeError):
 
 class Blocked(ForgeError):
     """The run cannot continue without the user."""
+
+    def __init__(self, message: str, failure: str = "blocked"):
+        super().__init__(message)
+        self.failure = failure  # the kind of failure, for the record
 
 
 class Cancelled(Exception):
@@ -81,6 +87,17 @@ class Assignment:
     context_tokens: int | None = None
     composed: Composed | None = None  # what the prompt was made of
     context_id: str | None = None  # where that is recorded
+    requires_changes: bool = True  # of an agent that writes: whether changing nothing is a failure
+    timeout_minutes: int | None = None  # both can only lower the agent's own limits
+    max_attempts: int | None = None
+
+    @property
+    def must_change(self) -> bool:
+        return self.agent.writes is not None and self.requires_changes
+
+
+# Told when an attempt moves its task on: the new state, the attempt's id and the reason.
+Phase = Callable[[TaskStatus, str, str], None]
 
 
 @dataclass
@@ -102,16 +119,23 @@ class ExecutionService:
         cancelled: Callable[[], bool],
         note: Callable[[str, str], None],
         save_partial: Callable[[], None] = lambda: None,
+        phase: Phase = lambda state, attempt, reason: None,
     ) -> Outcome:
-        """`note(kind, message)` tells the user; `save_partial` keeps a rejected diff before it is reset."""
+        """`note(kind, message)` tells the user; `save_partial` keeps a rejected diff before it is reset.
+
+        The caller has queued the task. On success it is left in `validating`, for the caller to accept.
+        """
         engines, problems = self.router.candidates(work.agent, work.avoid)
-        settings = self._limits(work.agent)
+        settings = self._limits(work)
+        waiting = False
         for place, engine in enumerate(engines):
             first, history = work.prompt + self._schema_text(engine, work), []
             prompt = first
             while True:
+                if waiting:
+                    phase(TaskStatus.QUEUED, "", "")
                 result, gates, request = await self._attempt(
-                    work, engine, prompt, len(history) + 1, cancelled, note, save_partial
+                    work, engine, prompt, len(history) + 1, cancelled, note, save_partial, phase
                 )
                 error = _error(result, gates)
                 if error is None:
@@ -132,22 +156,26 @@ class ExecutionService:
                 problems.append(f"{engine.name}: {error.message[:300] or error.category}")
                 note("retry", f"{work.agent.id} on {engine.name}: {error.message[:200]} {decision.reason}")
                 if decision.action == Action.STOP:
-                    raise Blocked(self._failure(work, problems, decision.reason))
+                    raise Blocked(self._failure(work, problems, decision.reason), error.category)
+                phase(TaskStatus.RETRY_WAIT, str(request.run_id), f"{error.category}: {decision.reason}")
+                waiting = True
                 if decision.action == Action.FALLBACK:
                     break
                 history.append(error.category)
                 prompt = _next_prompt(decision, first, prompt, error, result)
-                await _sleep(decision.delay_seconds, cancelled)
+                # A little longer each time by chance, so that retries do not all arrive together.
+                await _sleep(decision.delay_seconds * random.uniform(1, 1.2), cancelled)
                 if cancelled():
                     raise Cancelled
-        raise Blocked(self._failure(work, problems, "No engine is available for this work."))
+        raise Blocked(self._failure(work, problems, "No engine is available for this work."), "no_engine")
 
-    def _limits(self, agent: Agent) -> Settings:
-        """An agent's own limit on attempts can lower the setting, never raise it."""
+    def _limits(self, work: Assignment) -> Settings:
+        """The limit on attempts of the agent or the task can lower the setting, never raise it."""
         most = self.settings.retry.max_attempts
-        if agent.max_attempts is None or agent.max_attempts >= most:
+        least = min(most, work.agent.max_attempts or most, work.max_attempts or most)
+        if least == most:
             return self.settings
-        retry = self.settings.retry.model_copy(update={"max_attempts": agent.max_attempts})
+        retry = self.settings.retry.model_copy(update={"max_attempts": least})
         return self.settings.model_copy(update={"retry": retry})
 
     def _failure(self, work: Assignment, problems: list[str], advice: str) -> str:
@@ -166,7 +194,7 @@ class ExecutionService:
         writes = work.agent.writes
         allowed = {"code": ["**"], "tests": work.paths.tests, "docs": work.paths.docs}.get(writes or "", [])
         allowed = work.agent.permissions.write_paths or allowed
-        contract = OutputContract(requires_changes=writes is not None)
+        contract = OutputContract(requires_changes=work.must_change)
         if work.schema:
             contract = OutputContract(
                 name=work.schema.__name__, json_schema=inline_schema(work.schema), requires_changes=False
@@ -176,14 +204,14 @@ class ExecutionService:
             working_directory=work.cwd.resolve(), prompt=prompt, context_refs=work.context_refs,
             skill_refs=work.skill_refs, allowed_paths=allowed,
             allowed_commands_profile="edit-files" if writes else "read-only",
-            timeout_seconds=work.agent.timeout_minutes * 60, output_contract=contract,
+            timeout_seconds=min(work.agent.timeout_minutes, work.timeout_minutes or work.agent.timeout_minutes) * 60, output_contract=contract,
             metadata=RequestMetadata(
                 attempt=attempt, correlation_id=work.workflow_run_id,
                 idempotency_key=f"{work.stage}:{work.task_id}:{sha256(work.prompt)[:12]}",
             ),
         )  # fmt: skip
 
-    async def _attempt(self, work, engine: Adapter, prompt, number, cancelled, note, save_partial):
+    async def _attempt(self, work, engine: Adapter, prompt, number, cancelled, note, save_partial, phase):
         """Launch once and judge the outcome. Engine failures come back as data."""
         request = self._request(work, engine, prompt, number)
         authorize(work, engine, request)
@@ -196,23 +224,25 @@ class ExecutionService:
             agent_version=work.agent.version, agent_hash=work.agent.content_hash,
         )  # fmt: skip
         try:
-            return await self._judge(work, engine, request, queued, cancelled, note, save_partial)
+            return await self._judge(work, engine, request, queued, cancelled, note, save_partial, phase)
         except BaseException as e:
             # Whatever went wrong (git, the disk, a stopped task), the row must not stay "running".
             if self.runs.get(request.run_id) is None:
                 self._finish(work, request, _aborted(request, queued, e), [])
             raise
 
-    async def _judge(self, work, engine: Adapter, request, queued, cancelled, note, save_partial):
+    async def _judge(self, work, engine: Adapter, request, queued, cancelled, note, save_partial, phase):
         for kind in (EventType.RUN_CREATED, EventType.RUN_VALIDATED, EventType.RUN_QUEUED):
             self._event(request, kind)
         slot = "light" if work.agent.writes in ("tests", "docs") else "agent"
         async with self.guard.slot(slot, engine.name, lambda m: note("queue", m), cancelled) as granted:
             if not granted:
                 return _cancelled(request, queued), [], request
+            phase(TaskStatus.RUNNING, str(request.run_id), f"{work.agent.id} on {engine.name}")
             note("agent", f"{work.agent.id} started on {engine.name}: {work.task_id}")
             before = snapshot(work.workspace.repo)
             result = _clean_result(await self._launch(engine, request, cancelled))
+        phase(TaskStatus.VALIDATING, str(request.run_id), "")
         result = result.model_copy(update={"timing": result.timing.model_copy(update={"queued_at": queued})})
         work.workspace.changed(work.cwd)  # stages the diff and applies requested deletions
         result = result.model_copy(update={"changed_files": changed_files(work.cwd)})
@@ -226,11 +256,12 @@ class ExecutionService:
             self._finish(work, request, result, [moved])
             raise Blocked(
                 f"your checkout at {work.workspace.repo} changed while {work.agent.id} was working. Look at "
-                "`git status` there; if the changes are yours, commit them and run `forge resume`"
+                "`git status` there; if the changes are yours, commit them and run `forge resume`",
+                ErrorCategory.SCOPE,
             )
         gates = run_gates(
             result, schema=work.schema, writes=work.agent.writes, paths=work.paths, root=work.cwd,
-            allow_manifests=work.allow_manifests, write_paths=work.agent.permissions.write_paths, requires_changes=work.agent.writes is not None,
+            allow_manifests=work.allow_manifests, write_paths=work.agent.permissions.write_paths, requires_changes=work.must_change,
         )  # fmt: skip
         return result, gates, request
 
@@ -289,7 +320,7 @@ def authorize(work: Assignment, engine: Adapter, request: ExecutionRequest) -> N
     elif work.composed and sha256(work.prompt) != work.composed.context_hash:
         problem = "its prompt is not the one that was recorded"
     if problem:
-        raise Blocked(f"{agent.id} was not started: {problem}")
+        raise Blocked(f"{agent.id} was not started: {problem}", ErrorCategory.PERMISSION)
 
 
 def _error(result: ExecutionResult, gates) -> ExecutionError | None:

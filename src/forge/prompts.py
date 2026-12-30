@@ -98,7 +98,8 @@ Read the repository, then plan this work.
 - Test tasks edit only those files. They work from the requirements and design, so they do not need to
   depend on the code tasks. At least one is required.
 - Documentation tasks edit only: {", ".join(cfg.paths.docs)}.
-- Tasks that touch the same files must depend on each other.
+- Tasks that touch the same files must depend on each other. Tasks that do not may run at the same time, so list
+  in files what each one will change.
 - Prefer packages the project already has. List any package that must be added in new_dependencies.
 - Plan secure defaults: no built-in fallback for a secret (missing or empty must be an error), no weakened
   checks for development, and no sensitive data in logs or responses.
@@ -167,7 +168,7 @@ def task(
             objective=f"{row['description']}\n\n{request}",
             scope=[scope, *leave, *p.requirements],
             non_goals=["Work that belongs to another task or that nobody asked for."],
-            acceptance=[*json.loads(row["acceptance"]), *p.acceptance_criteria],
+            acceptance=list(dict.fromkeys([*json.loads(row["acceptance"]), *p.acceptance_criteria])),
             constraints=[
                 dependencies,
                 "Do not edit CI files, build wrappers, lint or test configuration, forge.yaml or any .env file.",
@@ -224,11 +225,16 @@ Read the code, tests and documentation, then say exactly what each must change s
 """
 
 
-def review(run, checks: list[CheckResult]) -> str:
+def review(run, checks: list[CheckResult], concerns: list[str] = ()) -> str:
+    look = (
+        f"\n\nFORGE also noticed the following. Judge whether it matters:\n{_list(concerns)}"
+        if concerns
+        else ""
+    )
     results = _list(f"{c.name}: {'passed' if c.passed else 'failed'}" for c in checks)
     return f"""{_requirements(run)}{_design(run)}
 # Check results
-{results}
+{results}{look}
 
 # Your task
 Review the change. The full diff is in .forge-context/changes.diff; the resulting files are in this directory.

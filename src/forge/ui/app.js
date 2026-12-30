@@ -107,8 +107,10 @@ const act = (action, extra = {}) => attempt(async () => {
   if (S.busy) return;
   S.busy = true; draw();
   try {
-    await api(`run/${S.runId}/${action}`, { text: $("text").value, files: await payload(), ...extra });
-    clearComposer();
+    // Only a decision takes what is in the box; other buttons leave a half-written message alone.
+    const takes = ["approve", "reject", "merge", "accept"].includes(action);
+    await api(`run/${S.runId}/${action}`, takes ? { text: $("text").value, files: await payload(), ...extra } : extra);
+    if (takes) clearComposer();
   } finally { S.busy = false; }
   await refresh();
 });
@@ -146,7 +148,36 @@ function deliveryCard(live) {
     live && el("div", { class: "acts" }, button("Merge into my project", "merge"), button("Accept without merging", "accept", {}, "second"),
       el("button", { type: "button", class: "quiet", onclick: () => setTab("changes") }, "See changes")));
 }
-const LINES = { task: "Done", check: "Checks", review: "Review", fix: "Fixing", retry: "Retrying", queue: "Waiting", recover: "Recovered", run: "Run" };
+function refuse(task) {
+  if ($("text").value.trim()) return act("reject", { task })();
+  toast("Write why in the box below, then press Refuse."); $("text").focus();
+}
+function approvalCard(t) {
+  const q = t.request, files = q.files || [];
+  return el("div", { class: "card ask" },
+    el("h2", {}, "Approve this task?"),
+    el("p", {}, el("strong", {}, q.action || t.title)),
+    q.reason && el("p", {}, el("strong", {}, "Why you are asked: "), inline(q.reason)),
+    q.risk && el("p", {}, el("strong", {}, "Risk: "), q.risk),
+    files.length ? el("p", {}, el("strong", {}, "Files: "), files.flatMap((f, i) => [i ? ", " : "", el("code", {}, f)])) : "",
+    q.details && fold("task" + t.approval, "What it will do", ...markdown(q.details)),
+    el("div", { class: "acts" }, button("Approve", "approve", { task: t.task }),
+      el("button", { type: "button", class: "second", disabled: S.busy, onclick: () => refuse(t.task) }, "Refuse")));
+}
+const retryButton = (t) => button(`Try again: ${t.title}`, "retry", { task: t.key }, "second");
+const STUCK = { blocked: "Stopped, and needs you", interrupted: "Interrupted", paused: "Paused", failed: "FORGE hit an error" };
+function stuckCard(r) {
+  const why = { interrupted: "FORGE was closed or crashed during this run. Finished work is safe.", paused: "You paused this run. Finished work is safe." }[r.status] || r.reason;
+  return el("div", { class: "card" + (r.status === "paused" ? "" : " bad") },
+    el("h2", {}, STUCK[r.status]),
+    el("p", {}, why),
+    el("div", { class: "acts" }, button("Resume", "resume"),
+      r.tasks.filter((t) => t.can_retry).map(retryButton),
+      r.status === "blocked" && /check/i.test(r.reason) && el("button", { type: "button", class: "second", onclick: attempt(async () => setup(await api("project/inspect", { path: project().path }), true)) }, "Edit check commands"),
+      /fix rounds/.test(r.reason) && button("Resume with more fix rounds", "resume", { more_fixes: true }, "second"),
+      button("Cancel run", "cancel", {}, "second")));
+}
+const LINES = { task: "Task", check: "Checks", review: "Review", fix: "Fixing", retry: "Retrying", queue: "Waiting", recover: "Recovered", run: "Run" };
 function drawThread() {
   const box = $("thread"), r = S.run, atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 90;
   if (!S.state.projects.length) return box.replaceChildren(el("div", { class: "welcome" },
@@ -159,25 +190,34 @@ function drawThread() {
     el("div", { class: "ideas" }, ["Add tests for the parts that have none", "Find and fix a bug: ", "Add a new feature: "].map((t) =>
       el("button", { class: "second", onclick: () => { $("text").value = t; $("text").focus(); size(); } }, t.replace(/: $/, "…"))))));
   const out = [el("div", { class: "me" }, r.request, r.attachments.length ? el("span", { class: "files" }, r.attachments.map((n) => n.replace(/^\d+-/, "")).join(", ")) : "")];
-  const last = {}; r.timeline.forEach((t) => { if (t.ask) last[t.ask === "delivery" ? "delivery" : "plan"] = t.id; });
+  const slot = (ask) => (ask === "delivery" ? "delivery" : "plan");
+  const last = {}; r.timeline.forEach((t) => { if (t.ask && t.ask !== "task") last[slot(t.ask)] = t.id; });
   for (const t of r.timeline) {
-    if (t.kind === "approval") {
+    if (t.kind === "approval" && t.ask === "task") {
+      if (t.decision === "pending") out.push(approvalCard(t));
+      else out.push(el("div", { class: "line" }, `Asked to approve: ${t.title}`));
+      const said = { approved: "Approved", rejected: "Refused" }[t.decision];
+      if (said) out.push(el("div", { class: "me" }, [said, t.comment].filter(Boolean).join(": ")));
+    } else if (t.kind === "approval") {
+      if (!t.ask) continue;
       const live = t.decision === "pending", delivery = t.ask === "delivery";
-      if (last[delivery ? "delivery" : "plan"] === t.id) out.push(delivery ? deliveryCard(live) : r.plan ? planCard(live) : "");
+      if (last[slot(t.ask)] === t.id) out.push(delivery ? deliveryCard(live) : r.plan ? planCard(live) : "");
       else out.push(el("div", { class: "line" }, delivery ? "An earlier delivery" : t.ask === "questions" ? "The plan had questions" : "An earlier plan"));
       const said = { approved: delivery ? "Accepted" : t.ask === "questions" ? "" : "Approved", rejected: "" }[t.decision];
       if (said != null && (said || t.comment)) out.push(el("div", { class: "me" }, [said, t.comment].filter(Boolean).join(": ")));
-    } else if (t.kind === "agent" || t.kind === "skills" || t.kind === "blocked" || / created$/.test(t.message)) continue;
+    } else if (["agent", "skills", "blocked", "failed"].includes(t.kind) || / created$/.test(t.message)) continue;
     else {
-      const tone = /FAILED|WARNING/.test(t.message) || t.kind === "retry" ? " bad" : t.kind === "task" || /passed|delivered/.test(t.message) ? " good" : "";
-      out.push(el("div", { class: "line" + tone }, el("b", {}, LINES[t.kind] || t.kind), " ", t.kind === "task" ? t.message.replace(" done (", " (") : t.message));
+      const done = t.kind === "task" && t.message.includes(" done (");
+      const tone = /FAILED| failed|WARNING/.test(t.message) || t.kind === "retry" ? " bad" : done || /passed|delivered/.test(t.message) ? " good" : "";
+      out.push(el("div", { class: "line" + tone }, el("b", {}, done ? "Done" : LINES[t.kind] || t.kind), " ", done ? t.message.replace(" done (", " (") : t.message));
     }
   }
-  if (r.status === "blocked" || r.status === "interrupted") out.push(el("div", { class: "card bad" },
-    el("h2", {}, r.status === "blocked" ? "Stopped, and needs you" : "Interrupted"),
-    el("p", {}, r.status === "blocked" ? r.reason : "FORGE was closed or crashed during this run. Finished work is safe."),
-    el("div", { class: "acts" }, button("Resume", "resume"), r.status === "blocked" && /check/i.test(r.reason) && el("button", { type: "button", class: "second", onclick: attempt(async () => setup(await api("project/inspect", { path: project().path }), true)) }, "Edit check commands"), /fix rounds/.test(r.reason) && button("Resume with more fix rounds", "resume", { more_fixes: true }, "second"), button("Cancel run", "cancel", {}, "second"))));
-  if (r.status === "running") out.push(el("div", { class: "line" }, "Working. You can close this window; the run continues. ", button("Stop", "cancel", {}, "quiet")));
+  if (STUCK[r.status]) out.push(stuckCard(r));
+  if (r.status === "running") out.push(el("div", { class: "line" },
+    r.pausing ? "Pausing. Tasks that are running will finish first. " : "Working. You can close this window; the run continues. ",
+    !r.pausing && button("Pause", "pause", {}, "quiet"), button("Stop", "cancel", {}, "quiet")));
+  if (r.status === "draft" || r.status === "ready") out.push(el("div", { class: "line" },
+    `Not started. Start it with "forge workflow start ${r.id}". `, button("Cancel run", "cancel", {}, "quiet")));
   box.replaceChildren(...out);
   if (atEnd) box.scrollTop = box.scrollHeight;
 }
@@ -189,6 +229,7 @@ function mode() {
   if (S.runId && !r) return { off: "Loading" };
   if (r?.waiting_for === "questions") return { action: "approve", send: "Send answers", label: "Answering the plan's questions", ask: "Your answers" };
   if (r?.waiting_for === "plan") return { action: "reject", send: "Send feedback", label: "Changing the plan", ask: "What should be different in the plan?" };
+  if (r?.waiting_for === "task") return { action: "reject", task: r.ask.task, send: "Refuse", label: `Refusing the task "${r.ask.title}"`, ask: "Why should it not be done? To allow it, press Approve above." };
   if (r?.waiting_for === "delivery") return { action: "reject", send: "Request changes", label: "Asking for changes to this delivery", ask: "What should change?" };
   if (S.state.active || r?.status === "running") return { off: "FORGE is working. It takes one request at a time." };
   return { send: "Build it", ask: "Describe what you want built. Paste or drop images and files here.", label: r ? "Starts a new request" : "" };
@@ -224,7 +265,7 @@ const send = attempt(async () => {
   const m = mode();
   if (m.off || S.busy) return;
   if (!$("text").value.trim()) return toast("Write a message first.");
-  if (m.action) return act(m.action)();
+  if (m.action) return act(m.action, { task: m.task })();
   S.busy = true; draw();
   let made;
   try {
@@ -298,7 +339,7 @@ function drawRail() {
   const r = S.run, stage = r && ({ report: "delivery", revise: "build" }[r.stage] || r.stage), at = STAGES.findIndex(([k]) => k === stage);
   $("rail").replaceChildren(...STAGES.map(([, label], i) => {
     const here = i === at && r.status !== "delivered";
-    const cls = !r ? "" : i < at || r.status === "delivered" ? "past" : !here ? "" : r.status === "waiting" ? "ask" : r.status === "running" ? "here" : "stuck";
+    const cls = !r ? "" : i < at || r.status === "delivered" ? "past" : !here ? "" : r.status === "waiting" || r.status === "paused" ? "ask" : r.status === "running" ? "here" : "stuck";
     return el("li", { class: cls, "aria-current": here ? "step" : null }, label);
   }));
 }
@@ -311,13 +352,16 @@ const mapNodes = () => ({ ...NODES, ...Object.fromEntries((S.state?.agents || []
   .map((a, i) => [a.id, [a.id.slice(0, 3).toUpperCase(), ...SPARE[i]]])) });
 const shortName = (id) => SHORT[id] || agentName(id);
 const VERB = { read: "Reading", search: "Searching", edit: "Editing", denied: "Blocked:", say: "" };
+/** Whether FORGE is running the project's commands: in the check step, or before the plan is made. */
+const checking = (r) => r.status === "running" && (r.tasks.some((t) => t.kind === "check" && ["running", "validating"].includes(t.status))
+  || (r.stage === "plan" && !r.attempts.some((a) => a.status === "running")));
 function nodeStates() {
   const r = S.run, out = {};
   if (!r) return out;
-  for (const t of r.tasks) if (t.status === "pending") out[t.agent] = "queued";
+  for (const t of r.tasks) if (t.agent && ["pending", "ready", "waiting_approval", "queued", "retry_wait"].includes(t.status)) out[t.agent] = "queued";
   for (const a of r.attempts) out[a.agent] = a.status === "running" ? "live" : a.status === "succeeded" ? (out[a.agent] === "queued" ? "queued" : "done") : a.status === "failed" ? "failed" : out[a.agent] || "failed";
   if (r.checks.length) out.checks = r.checks.every((c) => c.passed) ? "done" : "failed";
-  if (r.status === "running" && (r.stage === "check" || r.stage === "plan") && !r.attempts.some((a) => a.status === "running")) out.checks = "live";
+  if (checking(r)) out.checks = "live";
   if (r.status !== "running") for (const k in out) if (out[k] === "live") out[k] = "failed";
   return out;
 }
@@ -334,7 +378,7 @@ function drawMap(states) {
     g.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); choose(); } });
     nodes.push(g);
   }
-  const words = { running: "Working", waiting: "Needs you", blocked: "Stopped", interrupted: "Interrupted", delivered: "Delivered", cancelled: "Cancelled" };
+  const words = { running: "Working", waiting: "Needs you", blocked: "Stopped", interrupted: "Interrupted", paused: "Paused", failed: "Error", draft: "Not started", ready: "Not started", delivered: "Delivered", cancelled: "Cancelled" };
   $("map").replaceChildren(...links, svg("circle", { class: "core" + (going ? "" : " rest"), cx, cy, r: 46 }),
     svg("text", { class: "corelabel", x: cx, y: cy + 1 }, r ? words[r.status] || r.status : "Ready"),
     svg("text", { class: "coresub", x: cx, y: cy + 18 }, r?.fix_round ? `fix round ${r.fix_round}` : ""), ...nodes);
@@ -342,7 +386,7 @@ function drawMap(states) {
 function drawNow() {
   const live = S.run?.status === "running" ? S.run.attempts.filter((a) => a.status === "running") : [];
   const rows = live.map((a) => [shortName(a.agent), a.now ? `${VERB[a.now.kind] ?? ""} ${a.now.text}`.trim() : "Thinking", clock(a.seconds), a.engine]);
-  if (!rows.length && S.run?.status === "running" && ["check", "plan"].includes(S.run.stage)) rows.push(["Check runner", "Running the project's checks", "", ""]);
+  if (!rows.length && S.run && checking(S.run)) rows.push(["Check runner", "Running the project's checks", "", ""]);
   $("now").replaceChildren(...rows.map(([who, what, time, engine]) => el("div", {}, el("b", {}, who), el("span", { title: what }, what), el("time", {}, [engine, time].filter(Boolean).join(" · ")))));
 }
 const NAMES = { claude: "Claude", antigravity: "Antigravity", opencode: "OpenCode" };
@@ -365,6 +409,23 @@ function attemptLine(a, who) {
     a.files.length && `${a.files.length} ${a.files.length === 1 ? "file" : "files"}`].filter(Boolean).join(" · ");
   return el("small", {}, `${who ? who + " on " : ""}${engineName(a.engine)}: ${facts}`,
     a.error && el("span", { class: "why" }, a.error), a.next && el("span", { class: "why" }, "Next: " + a.next), skillList(a.skills));
+}
+
+const STATES = { pending: "not started", ready: "ready to start", waiting_approval: "needs your approval", queued: "about to start",
+  running: "working", validating: "being checked", retry_wait: "waiting to try again", blocked: "blocked", succeeded: "done",
+  failed: "failed", cancelled: "cancelled", skipped: "skipped" };
+const DOTS = { succeeded: "delivered", failed: "blocked", blocked: "blocked", running: "running", validating: "running", waiting_approval: "waiting" };
+function taskRow(t) {
+  const tries = S.run.attempts.filter((a) => a.task === t.id);
+  const who = t.agent && `${agentName(t.agent)}${t.why_agent ? ` (${t.why_agent})` : ""}`;
+  const why = !["running", "validating", "succeeded"].includes(t.status) && t.reason;
+  const retry = t.can_retry && STUCK[S.run.status];
+  return el("div", { class: "task" + (t.status === "skipped" ? " muted" : "") },
+    el("div", {}, el("span", { class: "dot " + (DOTS[t.status] || "") }), el("span", {}, t.title), t.step && el("span", { class: "tag" }, "FORGE step")),
+    el("small", {}, [who, STATES[t.status] || t.status, t.optional && "optional", t.risk !== "low" && `${t.risk} risk`].filter(Boolean).join(", ")),
+    why && el("small", {}, why),
+    tries.map((a) => attemptLine(a)),
+    retry && el("div", { class: "acts" }, retryButton(t)));
 }
 
 function metricsTable({ overall, engines }) {
@@ -408,14 +469,11 @@ const drawPanel = attempt(async () => {
       box.replaceChildren(...(steps.length ? steps.map((s) => el("div", { class: "step " + s.kind }, el("span", { title: `${agentName(s.agent)} on ${s.engine}` }, shortName(s.agent)), el("span", {}, { read: "reads", search: "searches", edit: "edits", denied: "blocked", say: "says" }[s.kind]), el("span", {}, s.kind === "say" ? inline(s.text) : s.text))) : [empty("No steps yet.")]));
       if (end) box.scrollTop = box.scrollHeight;
     });
-  } else if (tab === "tasks") when("panel", [tab, id, S.run.tasks, S.run.checks, S.run.attempts.map((a) => [a.id, a.status])], () => {
-    const { tasks, attempts, checks } = S.run, other = attempts.filter((a) => a.task == null), color = { done: "delivered", failed: "blocked", running: "running" };
-    box.replaceChildren(...(tasks.length ? tasks.map((t) => {
-      const tries = attempts.filter((a) => a.task === t.id), after = t.after.map((i) => tasks.find((x) => x.id === i)?.title);
-      return el("div", { class: "task" }, el("div", {}, el("span", { class: "dot " + (color[t.status] || "") }), el("span", {}, t.title)),
-        el("small", {}, `${agentName(t.agent)}${t.why_agent ? ` (${t.why_agent})` : ""}, ${t.status}${after.length && t.status === "pending" ? `, after ${after.join(" and ")}` : ""}`),
-        tries.map((a) => attemptLine(a)));
-    }) : [empty("The plan's tasks appear here once you approve it.")]),
+  } else if (tab === "tasks") when("panel", [tab, id, S.busy, S.run.status, S.run.tasks, S.run.checks, S.run.attempts.map((a) => [a.id, a.status])], () => {
+    const { tasks, attempts, checks } = S.run, other = attempts.filter((a) => a.task == null);
+    const shown = tasks.filter((t) => t.status !== "skipped"), skipped = tasks.filter((t) => t.status === "skipped");
+    box.replaceChildren(...(shown.length ? shown.map(taskRow) : [empty("The plan's tasks appear here once you approve it.")]),
+    ...(skipped.length ? [fold("skipped", `Skipped or replaced (${skipped.length})`, ...skipped.map(taskRow))] : []),
     ...(other.length ? [el("div", { class: "task" }, el("div", {}, el("span", {}, "Planning and review")), other.map((a) => attemptLine(a, agentName(a.agent))))] : []),
     ...checks.map((c) => el("div", { class: "task" }, el("div", {}, el("span", { class: "dot " + (c.passed ? "delivered" : "blocked") }), el("span", {}, `Check: ${c.name}`)), !c.passed && el("pre", {}, c.detail))));
   });

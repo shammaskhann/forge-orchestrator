@@ -61,6 +61,15 @@ def owner_alive(owner: str) -> bool:
         return False
 
 
+def _clean(value, limit: int):
+    """Text with secrets masked and cut to size, also inside lists and dicts."""
+    if isinstance(value, str):
+        return redact(value)[:limit]
+    if isinstance(value, dict):
+        return {k: _clean(v, limit) for k, v in value.items()}
+    return [_clean(v, limit) for v in value] if isinstance(value, list | tuple) else value
+
+
 class StateService:
     def __init__(
         self,
@@ -79,11 +88,7 @@ class StateService:
         actor: str = "forge", **payload,
     ) -> None:  # fmt: skip
         """Add to the audit trail: facts only, never prompts, and with secrets masked."""
-        clean = {
-            k: redact(v)[:EVENT_CHARS] if isinstance(v, str) else v
-            for k, v in payload.items()
-            if v not in (None, "")
-        }
+        clean = {k: _clean(v, EVENT_CHARS) for k, v in payload.items() if v not in (None, "")}
         self.db.insert(
             "events", run_id=run_id, at=now(), kind="audit", message="", type=type, task_id=task_id,
             run_uuid=run_uuid, actor=actor, payload=json.dumps(clean, default=str),
@@ -96,6 +101,7 @@ class StateService:
         expect: Status | None = None, recover: bool = False, **values,
     ) -> None:  # fmt: skip
         """Move a workflow. `values` are other columns to write in the same step."""
+        reason = _clean(reason, REASON_CHARS)
         with self.db.tx():
             row = self.db.one("SELECT status FROM workflow_runs WHERE id = ?", run_id)
             if row is None:
@@ -119,6 +125,7 @@ class StateService:
         expect: TaskStatus | None = None, run_uuid: str | None = None, recover: bool = False, **values,
     ) -> None:  # fmt: skip
         """Move a task. Running takes the lease for `run_uuid`; only its holder can go on to a result."""
+        reason = _clean(reason, REASON_CHARS)
         with self.db.tx():
             row = self.db.one("SELECT * FROM tasks WHERE id = ?", task_id)
             if row is None:
@@ -128,16 +135,14 @@ class StateService:
             lease = self.db.one("SELECT * FROM task_leases WHERE task_id = ?", task_id)
             if to == TaskStatus.RUNNING:
                 self._acquire(row["key"], task_id, run_uuid, lease)
-            elif old in TASK_LEASED and to in (
-                TaskStatus.VALIDATING,
-                TaskStatus.SUCCEEDED,
-                TaskStatus.RETRY_WAIT,
-            ):
-                # A result only counts from the attempt that still holds the task.
-                self._holder(row["key"], lease, run_uuid)
+            elif old in TASK_LEASED:
+                # Nobody but the holder may touch work in progress, and a result must name its attempt.
+                result = to in (TaskStatus.VALIDATING, TaskStatus.SUCCEEDED, TaskStatus.RETRY_WAIT)
+                if result or run_uuid or (lease and not self.abandoned(lease)):
+                    self._holder(row["key"], lease, run_uuid, result)
             if to not in TASK_LEASED:
                 self.db.run("DELETE FROM task_leases WHERE task_id = ?", task_id)
-            self.db.update("tasks", task_id, status=to, reason=reason[:REASON_CHARS], **values)
+            self.db.update("tasks", task_id, status=to, reason=reason, **values)
             self.event(
                 row["run_id"], TASK_EVENTS.get(to, f"task_{to}"), task_id=task_id,
                 run_uuid=run_uuid or (lease["run_uuid"] if lease else None), actor=actor, task=row["key"],
@@ -163,8 +168,9 @@ class StateService:
             task_id, run_uuid, self.owner, at, at + self.lease_seconds,
         )  # fmt: skip
 
-    def _holder(self, key: str, lease, run_uuid: str | None) -> None:
-        if not lease or lease["owner"] != self.owner or (run_uuid and lease["run_uuid"] != run_uuid):
+    def _holder(self, key: str, lease, run_uuid: str | None, named: bool) -> None:
+        other = lease and (run_uuid or named) and lease["run_uuid"] != run_uuid
+        if not lease or lease["owner"] != self.owner or other:
             raise LeaseLost(f"task {key} is no longer held by this attempt")
 
     def abandoned(self, lease) -> bool:
@@ -179,19 +185,35 @@ class StateService:
             (self.clock() + self.lease_seconds, self.owner, run_id),
         ).rowcount
 
+    def recover_lease(self, task_id: int) -> str:
+        """Take over a task whose holder has gone. Returns the attempt it was held for."""
+        with self.db.tx():
+            lease = self.db.one("SELECT * FROM task_leases WHERE task_id = ?", task_id)
+            if lease and lease["owner"] != self.owner and not self.abandoned(lease):
+                raise LeaseLost(f"task {task_id} is still being worked on by another process")
+            attempt = lease["run_uuid"] if lease else "recovered"
+            self.db.run("DELETE FROM task_leases WHERE task_id = ?", task_id)
+            self._acquire("", task_id, attempt, None)
+            return attempt
+
     # ---- approvals
 
     def ask(
         self, run_id: str, kind: str, *, task_id: int | None = None, revision: int | None = None, **payload
     ) -> int:
-        """Record a request for the user's decision. The same open request is not made twice."""
+        """Record a request for the user's decision. Asking again for something else replaces the open request."""
+        payload = _clean(payload, REASON_CHARS)
         with self.db.tx():
             same = self.db.one(
-                "SELECT id FROM approvals WHERE run_id = ? AND kind = ? AND task_id IS ? AND status = 'pending'",
+                "SELECT * FROM approvals WHERE run_id = ? AND kind = ? AND task_id IS ? AND status = 'pending'",
                 run_id, kind, task_id,
             )  # fmt: skip
-            if same:
+            if same and same["revision"] == revision and json.loads(same["payload"]) == payload:
                 return same["id"]
+            if same:
+                self.decide(
+                    same["id"], ApprovalStatus.CANCELLED, "replaced by a newer request", actor="forge"
+                )
             asked = self.db.insert(
                 "approvals", run_id=run_id, kind=kind, task_id=task_id, revision=revision,
                 payload=json.dumps(payload), created_at=now(),
@@ -218,7 +240,7 @@ class StateService:
         run_uuid: str | None = None, detail: str = "", evidence: str = "",
     ) -> None:  # fmt: skip
         """The verdict of a gate on a whole task or change. None means it could not be decided."""
-        detail = redact(detail)[-REASON_CHARS:]
+        detail, evidence = redact(detail)[-REASON_CHARS:], redact(evidence)
         with self.db.tx():
             self.db.insert(
                 "gate_results", run_id=run_id, task_id=task_id, run_uuid=run_uuid, gate_type=gate_type, name=name,

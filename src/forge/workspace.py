@@ -66,7 +66,7 @@ def snapshot(repo: Path) -> str:
     return head(repo) + "\n" + git(repo, "status", "--porcelain", "-uall")
 
 
-def _match(path: str, patterns: list[str]) -> bool:
+def matches(path: str, patterns: list[str]) -> bool:
     return any(fnmatch(path.lower(), p.lower()) for p in patterns)
 
 
@@ -82,21 +82,21 @@ def violations(
     bad = []
     for f in files:
         name = f.rsplit("/", 1)[-1]
-        if _match(f, PROTECTED):
+        if matches(f, PROTECTED):
             bad.append(f"{f} (protected)")
-        elif _match(f, paths.protected):
+        elif matches(f, paths.protected):
             bad.append(f"{f} (protected by the project)")
-        elif _match(name, CHECK_CONFIG) or (name.lower() == "conftest.py" and writes != "tests"):
+        elif matches(name, CHECK_CONFIG) or (name.lower() == "conftest.py" and writes != "tests"):
             bad.append(f"{f} (configures the checks; report the problem instead)")
-        elif _match(name, MANIFESTS) and not (writes == "code" and allow_manifests):
+        elif matches(name, MANIFESTS) and not (writes == "code" and allow_manifests):
             bad.append(f"{f} (dependency file; no new dependency was approved)")
-        elif writes == "tests" and not _match(f, paths.tests):
+        elif writes == "tests" and not matches(f, paths.tests):
             bad.append(f"{f} (only test files allowed)")
-        elif writes == "docs" and not _match(f, paths.docs):
+        elif writes == "docs" and not matches(f, paths.docs):
             bad.append(f"{f} (only documentation allowed)")
-        elif writes == "code" and _match(f, paths.tests):
+        elif writes == "code" and matches(f, paths.tests):
             bad.append(f"{f} (tests belong to the test engineer)")
-        elif write_paths and not _match(f, write_paths):
+        elif write_paths and not matches(f, write_paths):
             bad.append(f"{f} (outside this agent's own paths)")
     return bad
 

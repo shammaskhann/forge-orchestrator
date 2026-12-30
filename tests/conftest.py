@@ -12,10 +12,10 @@ from forge.engine import Orchestrator, drive
 CHECK = "import pathlib,sys; t=pathlib.Path('src/app.py'); sys.exit(0 if t.exists() and 'GOOD' in t.read_text() else 'app.py is not GOOD')"
 
 
-def task(key, agent, depends_on=()):
+def task(key, agent, depends_on=(), **more):
     return {
         "key": key, "title": key, "description": f"do {key}", "agent": agent,
-        "depends_on": list(depends_on), "acceptance": [],
+        "depends_on": list(depends_on), "acceptance": [], **more,
     }  # fmt: skip
 
 
@@ -53,7 +53,8 @@ class Env:
         self.write_config({"name": "c", "command": [sys.executable, "-c", CHECK]})
         (self.repo / "README.md").write_text("hi\n")
         self.commit()
-        self.settings = Settings(min_free_mb=0, memory_poll_seconds=0.05)
+        # The load of the PC that runs the tests must not decide their outcome.
+        self.settings = Settings(min_free_mb=0, memory_poll_seconds=0.05, max_cpu_percent=0)
         self.said = []
         self.db = DB(self.home / "forge.db")
         self.gate = None
