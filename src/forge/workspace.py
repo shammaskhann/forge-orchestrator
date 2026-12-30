@@ -6,7 +6,7 @@ from fnmatch import fnmatch
 from pathlib import Path
 
 from .config import Paths
-from .process import clean_env
+from .process import clean_env, git_program
 
 # Never writable by an agent: secrets, CI, and files that steer git, FORGE or the engines.
 PROTECTED = [
@@ -40,7 +40,7 @@ class MergeConflict(GitError):
 
 
 def git(cwd: Path, *args: str, check: bool = True, hooks: bool = False) -> str:
-    base = ["git", "-c", "core.longpaths=true", "-c", "core.quotepath=off"]
+    base = [git_program(), "-c", "core.longpaths=true", "-c", "core.quotepath=off"]
     if not hooks:  # FORGE commits unattended and runs its own checks
         base += ["-c", "core.hooksPath=/dev/null"]
     proc = subprocess.run(

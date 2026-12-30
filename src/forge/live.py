@@ -6,7 +6,6 @@ one project asks git about its folder. What FORGE does not know stays None or em
 
 import json
 import os
-import shutil
 import sys
 import time
 from datetime import UTC, datetime, timedelta
@@ -28,6 +27,7 @@ from .integrations.hub import AGENT_NATIVE, TOOL_KINDS
 from .integrations.repository import RepositoryError, changed_entries, inspect, strip_credentials
 from .integrations.toolchain import detect_quality_reports
 from .models import TASK_FINAL, TASK_LIVE, Status, TaskStatus
+from .process import program
 from .projects import project_stack
 from .registry import PROJECT_SKILLS, _skill
 from .report import GATES, PROBLEMS
@@ -1182,7 +1182,8 @@ def agents(orc: Orchestrator) -> list[api.AgentView]:
     done = {
         r["agent"]: r
         for r in orc.db.all(
-            "SELECT agent, COUNT(*) AS n, SUM(status = 'succeeded') AS ok FROM agent_runs GROUP BY agent"
+            "SELECT agent, COUNT(*) AS n, SUM(status = 'succeeded') AS ok FROM agent_runs "
+            "WHERE status != 'running' GROUP BY agent"
         )
     }
     current = {a.agent: a for a in _working(orc, clean)}
@@ -1650,6 +1651,8 @@ def security(orc: Orchestrator) -> api.Security:
         for operation, reviewed in operations.get(id, []):
             risk = permissions.effective_risk(d, operation)
             access = {a.id: _decide(on, operation, reviewed, a).outcome for a in staff}
+            if d.kind == "native" and operation.name not in AGENT_NATIVE:
+                access = dict.fromkeys(access, "not_offered")
             rows.append(
                 {
                     "integration": id,
@@ -1749,7 +1752,7 @@ def _diagnostics(orc: Orchestrator, pulse: api.SystemPulse) -> list[api.Diagnost
     def found(name, ok, detail, fix="", bad="bad"):
         return api.Diagnostic(name=name, state="ok" if ok else bad, detail=detail, fix="" if ok else fix)
 
-    git = shutil.which("git")
+    git = program("git")
     version = ".".join(map(str, sys.version_info[:3]))
     checks = [
         found("Git", git, git or "not found", "Install Git for Windows."),

@@ -49,6 +49,7 @@ from .doctor import engine_status
 from .engine import ForgeError, drive
 from .integrations.contract import IntegrationFailure
 from .lint import check_project
+from .process import program
 from .projects import check, project_stack, register
 from .registry import Registry, RegistryError, load_agents
 from .report import GATES, duration, next_step, token_text
@@ -427,7 +428,7 @@ def doctor():
         ok = ok and (good or not required)
         table.add_row(name, "ok" if good else ("PROBLEM" if required else "note"), detail)
 
-    add("git", bool(shutil.which("git")), shutil.which("git") or "not found")
+    add("git", bool(program("git")), program("git") or "not found")
     vm = psutil.virtual_memory()
     free, total = vm.available // 2**20, vm.total // 2**20
     detail = f"{free} MB free of {total} MB; an agent starts at {settings.min_free_mb} MB"

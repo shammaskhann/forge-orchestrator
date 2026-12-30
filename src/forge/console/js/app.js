@@ -77,7 +77,7 @@ function drawTop() {
   $("top").replaceChildren(el("button", { type: "button", class: "quiet only-small", "aria-label": "Menu", onclick: () => document.body.classList.toggle("menu") }, icon("menu")),
     el("a", { class: "brand", href: "#/overview", "aria-label": "FORGE, home" }, el("img", { src: "/icon.svg", alt: "", width: 24, height: 24 }), el("span", {}, "FORGE")),
     el("button", { type: "button", class: "find", onclick: openPalette }, icon("search", 16), el("span", {}, "Search or run a command"), el("kbd", {}, "Ctrl K")),
-    demo ? el("a", { class: "demo", href: location.pathname, title: "Everything here is made up" }, "Demo: sample data", el("span", {}, "Leave")) : null,
+    demo ? el("a", { class: "demo", href: location.pathname, title: "Everything here is made up" }, "Demo: sample data", el("span", {}, "Leave")) : "",
     el("a", { class: "needs", href: "#/approvals", hidden: true }, icon("hand", 16), el("span")), el("div", { class: "vitals" }), el("div", { class: "link", role: "status" }));
 }
 const drawLink = () => { const n = document.querySelector("#top .link"); if (!n) return; document.body.classList.toggle("offline", !conn.online); n.className = "link " + (conn.online ? "" : "bad"); n.replaceChildren(el("i"), el("span", {}, conn.online ? "Connected" : "Not responding")); n.title = conn.updated ? `Last update ${time(new Date(conn.updated).toISOString())}` : ""; };

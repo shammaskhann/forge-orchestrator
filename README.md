@@ -23,11 +23,15 @@ next one when an engine is missing, signed out or out of quota. To sign in, run 
 ```
 
 1. **Open a project.** Pick any folder. FORGE suggests its setup and test commands; you confirm them.
-2. **Say what you want.** Paste, drop or attach images and files (up to 10, 10 MB each).
+2. **Say what you want.** Paste, drop or attach images and files (up to 10, 10 MB each). FORGE picks the kind of work,
+   or you do.
 3. **Approve the plan**, or type what should change.
-4. **Watch the agents.** Select one on the map to see only its steps. *Tasks* shows attempts,
-   *Changes* the diff, and *Engines* how each engine did.
+4. **Watch the agents** on the floor plan: who works, on what, and which tools they call. Select a step for its details.
+   The bar below replays the run from the start.
 5. **Merge the result**, accept it without merging, or ask for changes.
+
+*Approvals* holds everything that waits for you. Press Ctrl+K to find anything. *See a demo* shows sample data only, and
+says so at the top.
 
 Closing the window does not stop a run. The app's server listens only on this PC and stops after an hour without use.
 
@@ -78,6 +82,13 @@ FORGE uses the project's own wrapper. If a program is missing altogether, the ru
 | `forge registry doctor`, `forge registry events` | Check all definitions; see what changed and when |
 | `forge bench --selection`, `forge bench --workflows` | Measure skill selection, or the orchestration itself. Uses no quota |
 
+### Kinds of work
+
+FORGE has templates in `config/workflows/`: `feature`, `bug-fix`, `refactor`, `dependency-upgrade`, `tests`,
+`documentation`, `onboarding`, `review` and `release-readiness`. Name one with `forge run "..." --template bug-fix`, or let
+FORGE choose from your words. FORGE never chooses by itself a template that limits what may change, such as `review`.
+Put your own in `~/.forge/workflows`. A template can only narrow what agents may do.
+
 ### Step by step
 
 `forge run` does all of this in one go. Use these to look at and change the plan first, or to stop in between:
@@ -97,6 +108,56 @@ FORGE uses the project's own wrapper. If a program is missing altogether, the ru
 In a plan file you can give a task `approval: "why"` to be asked before it starts, `optional: true` if the work can be
 delivered without it, and `priority`, `files`, `timeout_minutes` or `max_attempts`. FORGE asks by itself before a task the
 planner calls high risk.
+
+## Tools, services and models
+
+Agents can use outside tools, but only through FORGE's gateway. It checks every call against your rules, writes it down
+before it is made, and refuses whatever it does not know. New integrations are off, except FORGE's own tools and the
+coding engines. The window's *Integrations* page does the same as these commands:
+
+```powershell
+forge integration list                       # everything FORGE can connect to
+forge mcp test time                          # start the server and read its tools
+forge mcp review time get_current_time       # you have read this tool; agents may use it
+forge integration enable time
+```
+
+A tool that only reads is allowed after your review. One that changes something others can see asks you every time, with a
+preview of exactly what will be sent. If a server changes a tool, the tool is off until you review it again.
+
+**GitHub.** Reads issues, pull requests and checks. Without a key it can read public repositories. To give it one, make a
+fine-grained token on GitHub with read-only access to the repositories you choose, then:
+
+```powershell
+forge secret set github/token                # asks for the token without showing it
+forge integration enable github
+```
+
+**A model service with your own key.** This is separate from your Claude Code plan and is billed by the service.
+
+```powershell
+forge secret set anthropic/api-key
+forge integration enable anthropic
+forge integration test anthropic
+```
+
+`openai-compatible` works the same way; set its address and models in `~/.forge/integrations/openai-compatible.yaml`.
+FORGE uses such a model only to sort a request when its words do not say what kind of work it is. It sends the request's text,
+never your code.
+
+Keys are encrypted by Windows for your user account. FORGE's files, records and window hold only their names.
+
+| Command | Purpose |
+|---|---|
+| `forge integration validate`, `inspect <id>`, `test <id>`, `disable <id>` | Look after one integration |
+| `forge integration new mcp_server` | Print a definition to copy into `~/.forge/integrations/<id>.yaml` |
+| `forge integration preview <id> <tool> --args "@args.json"` | What a call would do, without doing it |
+| `forge integration call <id> <tool> --args "@args.json"` | Make one call yourself |
+| `forge tool approvals`, `approve <n>`, `reject <n>` | Calls that wait for your yes |
+| `forge tool audit --workflow <run>` | Every call, allowed or refused |
+| `forge provider list`, `models`; `forge runtime list`, `test <id>` | Model services; coding engines |
+| `forge repo inspect`, `forge repo worktree create --task <name>` | Look at a repository; make a copy to work in |
+| `forge secret list`, `remove <name>` | Names of stored keys, never their values |
 
 ## Settings
 
@@ -178,6 +239,9 @@ security skill can only be added to. Keep passwords and keys out of `forge.yaml`
 - Code and prompts go to the engines' cloud services.
 - `.env` files, keys and known credential patterns are kept out of prompts and records. This is a safety net, not a
   guarantee.
+- An MCP server is a program that runs on your PC with your rights, outside FORGE's control. Add only ones you trust, with an
+  exact version.
+- FORGE never pushes, and never opens a pull request by itself.
 - One run at a time.
 
 More: [architecture](docs/ARCHITECTURE.md), [engine test results](docs/ENGINES.md).

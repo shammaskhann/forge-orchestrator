@@ -523,7 +523,7 @@ class ToolGateway:
         try:
             while True:
                 attempts += 1
-                result = await self._attempt(call, definition)
+                result = await self._attempt(call, definition, operation.schema_hash)
                 code = result.error.code if result.error else None
                 self._health(definition.id, code)
                 if not (code in TRANSIENT and repeatable and attempts <= self.retries):
@@ -561,7 +561,9 @@ class ToolGateway:
             self._finish(row, result)
         return result
 
-    async def _attempt(self, call: ToolCall, definition: IntegrationDefinition) -> ToolResult:
+    async def _attempt(
+        self, call: ToolCall, definition: IntegrationDefinition, schema_hash: str
+    ) -> ToolResult:
         """One try. The answer is rebuilt, so that a backend cannot set what only the gateway may."""
         try:
             async with asyncio.timeout(definition.timeout_seconds):
@@ -571,6 +573,7 @@ class ToolGateway:
                     timeout_seconds=definition.timeout_seconds,
                     max_result_bytes=definition.max_result_bytes,
                     idempotency_key=call.idempotency_key,
+                    schema_hash=schema_hash,
                     workspace=self.workspace(call.caller),
                 )
                 # A copy each time: a backend that changes its arguments must not change the next try.

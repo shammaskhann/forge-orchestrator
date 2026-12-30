@@ -8,7 +8,7 @@ import { openProject } from "../project.js";
 
 const headline = (f) => {
   const live = f.attempts.filter((a) => a.status === "running"), c = f.card;
-  if (c.status === "waiting") return ["FORGE needs you", c.reason || "Look and decide"];
+  if (c.status === "waiting") return ["FORGE needs you", { plan: "The plan is ready. Read it and decide.", questions: "The Lead has questions before the work starts.", delivery: "The work is ready. Look at it and decide.", budget: "The limit is reached. Decide whether to go on." }[f.waiting_for] || c.current || "Look and decide"];
   if (live.length) return [live.map((a) => agentName(a.agent)).join(live.length > 2 ? ", " : " and ") + (live.length > 1 ? " are working" : " is working"), live.map(doing).join(" · ")];
   return { running: ["FORGE is working", c.current], delivered: ["Delivered", c.title], blocked: ["Stopped", c.reason], paused: ["Paused", c.current], interrupted: ["Interrupted", "Resume to go on"], cancelled: ["Cancelled", c.title], failed: ["FORGE hit an error", c.reason] }[c.status] || ["Ready", c.title];
 };

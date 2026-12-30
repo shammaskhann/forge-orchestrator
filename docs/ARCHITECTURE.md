@@ -42,6 +42,9 @@ design, the checks, the review and the report, so no plan can leave them out.
 | `select.py` | Match an agent to the work and choose its skills, with a reason for each |
 | `compose.py`, `prompts.py` | Put role, rules, skills, project profile and task into one prompt |
 | `registry_store.py` | Index the definitions in SQLite; record what every prompt was made of |
+| `templates.py` | Kinds of work: extra guidance for the planner, and what agents may not do |
+| `integrations/` | Everything outside FORGE; see [Integrations](#integrations) |
+| `server.py`, `desk.py`, `live.py`, `api.py` | The app's local server: requests, changes, what each screen shows, and its shapes |
 
 ## Rules the code keeps
 
@@ -165,6 +168,51 @@ Runs from before milestone 4 have no graph. When you continue one, FORGE builds 
 If the run stopped because a fix for failed checks could not be made, resuming drops that fix and runs the checks
 again with the commands registered now. The cause may be gone, and repeating the same instructions would not help.
 
+## Integrations
+
+```
+agent (Claude Code, OpenCode)            you (window, commands)
+        | MCP over stdio                        |
+   bridge.py: who is asking?                    |
+        +---------------> gateway.py <----------+
+                permissions -> approval -> audit row -> call -> redact -> frame as untrusted
+                       |              |               |
+                 MCP servers     connectors     FORGE's own tools
+```
+
+There are five kinds, each with its own contract: `model_provider`, `agent_runtime`, `mcp_server`, `connector` and `native`.
+Each is a YAML file in `config/integrations/`, `~/.forge/integrations/` or a project's `.forge/integrations/`. A project's file
+can only narrow.
+
+| Module | Job |
+|---|---|
+| `contract.py` | Definitions, operations, risk classes, calls, results and errors |
+| `registry.py` | Load, check and merge definitions; on or off; reviewed tools; health |
+| `permissions.py` | Allowed, denied or ask. What nothing names is denied |
+| `gateway.py` | The only way to a tool: decide, record, call, retry only when safe, redact |
+| `bridge.py` | The MCP server each engine attempt gets, limited to that attempt's rights |
+| `hub.py` | Joins all of it for the engine, the commands and the window |
+| `mcp_client.py` | MCP over stdio or HTTP, checked addresses, limits on size and time |
+| `connectors/`, `providers/`, `runtimes.py` | GitHub; Messages and Chat Completions APIs; the three engines |
+| `secrets.py`, `oauth.py` | Keys encrypted with Windows DPAPI; sign-in with PKCE |
+| `routing.py`, `usage.py` | Which model or engine fits a piece of work, and why; usage with its source |
+| `toolchain.py`, `repository.py` | FORGE's own tools; inspecting repositories, worktrees and paths |
+
+- **The caller is not asked who it is.** The bridge gets only an attempt's id and reads the agent, project, run and rights
+  from the database. A finished attempt gets nothing.
+- **Risk** is `read_only`, `write_local`, `external_write`, `destructive` or `production`. A server's own claim about its
+  tools is never believed; you classify them. The review is bound to a hash of the tool, so a changed tool is off.
+- **An approval** covers one call with stored arguments, for a limited time. The agent is told that the owner has been
+  asked and goes on without the answer. It is not a standing permission.
+- **The audit row is written first.** If it cannot be written, the call is not made. After a crash in the middle of a call the
+  row still says `running`.
+- **Retries:** reads are repeated after a temporary failure. Writes are not, and carry a key, so the next attempt at the same
+  task gets the first outcome instead of a second call.
+- **Tool output is data.** It is redacted, cut to size and framed as untrusted before an agent sees it.
+- **Agents are given** FORGE's `git_status`, `git_diff`, `git_log`, `dependencies` and `static_analysis`, plus the reviewed tools
+  of the integrations that are on. If nothing beyond FORGE's own is available, no tool server is started, to save memory.
+- **Antigravity gets no tools:** its configuration has no way to limit a tool server to one session.
+
 ## Differences from the original specification
 
 | Specification | Here | Why |
@@ -190,6 +238,23 @@ again with the commands registered now. The cause may be gone, and repeating the
 | Ask for approval when a gate keeps failing | The run stops as `blocked`; `--more-fixes` is the approval | The same decision with fewer steps |
 | Files outside a task's declared scope fail the diff gate | They are reported to the reviewer | Planners guess file names; roles and protected files stay strict |
 | Skill summaries sent before full text | Skills left out are not mentioned to the agent | It could not open them, so a summary would only cost tokens |
+| LangGraph node or service for tools (milestone 5) | An MCP server for each attempt | Engines already speak MCP; one gateway serves all |
+| A remote agent runtime | Not built | It needs a paid API account. The runtime contract has room for it |
+| Tables for each integration kind | `integrations` and its companions, one row per definition | Files are the definitions; the database keeps state |
+| Agent asks, waits, and gets an approved call's result | The agent goes on; you see the result, a later attempt gets its outcome | An engine session cannot wait hours for you |
+| Prepare a pull request when approved | `pr_create` exists in the GitHub connector and always asks; delivery does not use it | FORGE never pushes, so there is no branch to open it from |
+| Agents get file, edit and check tools from the gateway | Engines use their own file tools; gates check the result; FORGE runs the checks | Two ways to edit would mean two sets of rules |
+| Each runtime can be limited to some agents | It can be switched off, or limited to projects; agents choose engines by profile | Profiles already do this |
+| Edit the workflow graph in the window | Read-only; change a plan in words or with `forge workflow plan --from` | A dragged edge would skip the plan checks |
+| Forms to edit agents and skills | Agents: the YAML with checks and a comparison. Skills: read-only | Files in git are the only definitions |
+| React or similar with a component library | Plain ES modules, no build step | Nothing to install or update; served only from this PC |
+| Push updates to the page | The page asks every 1 to 8 seconds, only for the open screen | One user, one PC |
+| Human correction rate | Not shown | FORGE does not see what you change after a merge |
+| Enter a key in the window | A command that asks for it in a terminal | The page then never holds a secret |
+
+**Tested only against stand-ins on this PC, not against the real service:** both model APIs (they need a key), GitHub with
+a token, GitHub writes, OAuth sign-in and renewal, MCP over HTTP with real certificates, rate limits. **Tested for real:** Claude
+Code using an MCP server and public GitHub through the gateway.
 
 ## Adding an engine
 
@@ -198,13 +263,20 @@ that the engine can be kept away from the shell and inside the workspace. If it 
 
 ## The app window
 
-`forge ui` starts a standard-library HTTP server (`server.py`) and opens `ui/` in a browser app window. It has no
+`forge ui` starts a standard-library HTTP server (`server.py`) and opens `console/` in a browser app window. It has no
 build step and no dependencies.
 
-- **State** still lives only in SQLite. `view.py` turns it into JSON and the page asks for it every 1 to 4 seconds.
+- **State** still lives only in SQLite. `live.py` turns it into the shapes in `api.py`, and the page asks for the open screen
+  every 1 to 8 seconds. What FORGE does not know is shown as not known, never as zero.
+- **The floor** (`floor.js`) draws the stored graph. A card is hot only while an attempt runs, and a line to a tool appears only
+  for a recorded call. `replay.js` rebuilds any earlier moment from the same records.
+- **Sample data** (`demo.py`) is served at one address and used only by `/?demo`, where every action is off.
+- **Changes** go through `desk.py` or the engine, under the same rules as the commands. A decision is refused if it was already
+  made or something else is asked first.
 - **Work** runs in a separate `forge.cli work <run>` process, so closing the window or its server does not stop a run.
   If a worker dies, the run shows as interrupted and can be resumed.
 - **Activity** comes from each engine's own event stream, saved in the attempt's `agent.out` and read by `activity.py`.
 - **Attachments** are kept with the run and copied into each worktree's `.forge-context/`, which git ignores.
 - **Security:** the server can start agents, so it binds to 127.0.0.1, checks the `Host` header, and requires a random
-  token that only its own page has. The page adds agent output as text nodes only, under a strict content policy.
+  token that only its own page has. Pages are a fixed list. The page adds text from outside as text nodes only, under a strict
+  content policy, and never asks for a key.

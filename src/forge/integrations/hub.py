@@ -105,7 +105,12 @@ class Integrations:
             from .mcp_client import McpServerClient  # slow to load, and rarely needed
 
             store = self.secrets
-            return McpServerClient(definition, lambda values: secrets.resolve(store, values), store.redact)
+            return McpServerClient(
+                definition,
+                lambda values: secrets.resolve(store, values),
+                store.redact,
+                lambda found: self.registry.record_operations(definition.id, found),
+            )
         raise IntegrationFailure(IntegrationErrorCode.INVALID_INPUT, f"{definition.id} offers no tools")
 
     def provider(self, id: str) -> ModelProviderAdapter:

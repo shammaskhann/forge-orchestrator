@@ -36,7 +36,7 @@ export function talk(ctx) {
   function planCard(live) {
     const p = flow.plan; if (!p) return null; const asks = flow.waiting_for === "questions" && live;
     return el("div", { class: "card" + (live ? " ask" : "") }, el("h3", {}, asks ? "Questions before I plan further" : "The plan"), asks ? [el("ol", {}, p.open_questions.map((q) => el("li", {}, inline(q)))), el("p", {}, "Answer in the box below.")] : [
-      el("p", {}, inline(p.summary)), el("ul", { class: "steps" }, p.tasks.map((t) => el("li", {}, el("em", {}, agentName(t.agent)), el("span", {}, inline(t.title))))), p.new_dependencies.length ? el("p", {}, el("strong", {}, "Adds packages: "), p.new_dependencies.join(", ")) : "",
+      markdown(p.summary), el("ul", { class: "steps" }, p.tasks.map((t) => el("li", {}, el("em", {}, agentName(t.agent)), el("span", {}, inline(t.title))))), p.new_dependencies.length ? el("p", {}, el("strong", {}, "Adds packages: "), p.new_dependencies.join(", ")) : "",
       fold("req", `What it must do (${p.requirements.length})`, el("ul", {}, p.requirements.map((x) => el("li", {}, inline(x))))), fold("crit", `How it will be judged (${p.acceptance_criteria.length})`, el("ul", {}, p.acceptance_criteria.map((x) => el("li", {}, inline(x))))),
       live && [el("p", { class: "soft" }, "Check what it must do first. Every later step builds on it."), el("div", { class: "acts" }, button("Approve plan", send("approve", {}, "Plan approved"), "", { disabled: !may("approve") }), button("Cancel run", cancel, "second"))]]);
   }

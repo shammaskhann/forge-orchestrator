@@ -15,7 +15,7 @@ from pydantic import BaseModel
 
 from ..config import ProjectConfig, load_project
 from ..context import is_secret_path, redact
-from ..process import clean_env, kill_tree
+from ..process import clean_env, git_program, kill_tree
 from ..projects import detect_stack, project_stack
 from ..workspace import CHECK_CONFIG, PROTECTED, GitError, Workspace, git
 from .endpoints import check_endpoint
@@ -279,7 +279,7 @@ def clone(url: str, dest_parent: Path, name: str, *, timeout: float = 600) -> Pa
         f"protocol.{protocol}.allow=always", "credential.helper=", "credential.interactive=never",
         "core.askPass=", "http.followRedirects=false",
     ]  # fmt: skip
-    argv = ["git", *(a for s in settings for a in ("-c", s)), "clone", "-q", "--template=",
+    argv = [git_program(), *(a for s in settings for a in ("-c", s)), "clone", "-q", "--template=",
             "--no-recurse-submodules", "--no-hardlinks", "--", source, str(target)]  # fmt: skip
     code, _, err, stopped = run_bounded(argv, parent, timeout)
     if stopped:

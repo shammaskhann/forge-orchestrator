@@ -89,7 +89,7 @@ def _service_message(body: bytes) -> str:
     try:
         data = jsonlib.loads(body)
     except (ValueError, RecursionError):
-        return body[:2000].decode("utf-8", "replace")
+        return body.decode("utf-8", "replace")  # cut only after the credentials are masked
     if not isinstance(data, dict):
         return ""
     error = data.get("error")

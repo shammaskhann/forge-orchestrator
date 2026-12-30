@@ -15,13 +15,14 @@ import threading
 import time
 import unicodedata
 import warnings
+from base64 import b64encode
 from collections import deque
 from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import quote, urljoin, urlsplit
 
 import anyio
 import httpx2
@@ -37,7 +38,8 @@ from referencing import Registry
 
 from ..context import redact as redact_text
 from ..contract import utcnow
-from ..process import _end_job, _job, clean_env, kill_tree, search_path
+from ..process import _end_job, _job, clean_env, kill_tree
+from ..process import program as find_program
 from .contract import (
     CallContext,
     Health,
@@ -55,6 +57,7 @@ from .contract import IntegrationErrorCode as Code
 from .endpoints import LOCAL, check_endpoint
 
 MAX_MESSAGE = 16 * 2**20  # one message from a server; more ends the connection
+MAX_LINE = 64 * 1024  # one line of a server's error output
 MAX_ITEMS = 500  # tools, resources or prompts
 MAX_PAGES = 100
 MAX_SCHEMA = 64 * 1024
@@ -108,11 +111,7 @@ class _Link:
 def _launch(command: list[str]) -> list[str] | str:
     """Resolve the program. A batch file needs cmd.exe, so nothing cmd would interpret may reach it."""
     name, args = command[0], command[1:]
-    if os.path.dirname(name):
-        program = shutil.which(name)
-    else:  # one directory at a time, so that the current directory is never searched
-        folders = (f for f in search_path().split(os.pathsep) if os.path.isabs(f))
-        program = next((found for f in folders if (found := shutil.which(os.path.join(f, name)))), None)
+    program = shutil.which(name) if os.path.dirname(name) else find_program(name)
     if not program:
         raise IntegrationFailure(Code.NOT_FOUND, f"the program {name} was not found")
     if Path(program).suffix.lower() not in (".cmd", ".bat"):
@@ -180,8 +179,17 @@ async def _stdio(argv: list[str] | str, env: dict[str, str], cwd: str, link: _Li
 
     def read_errors() -> None:
         with suppress(OSError, ValueError):
-            while line := child.stderr.readline(4096):
-                link.stderr.append(link.clean(line.decode("utf-8", "replace").rstrip()))
+            line, skip = b"", False
+            while piece := child.stderr.readline(4096):
+                line = b"" if skip else line + piece
+                ended = piece.endswith(b"\n")
+                if ended or len(line) > MAX_LINE:
+                    # Cleaned whole and then cut, so that no part of a secret is left at a border.
+                    if line:
+                        link.stderr.append(link.clean(line.decode("utf-8", "replace"))[:4096].rstrip())
+                    line, skip = b"", not ended
+            if line:
+                link.stderr.append(link.clean(line.decode("utf-8", "replace"))[:4096].rstrip())
 
     def write(data: bytes) -> None:
         child.stdin.write(data)
@@ -370,10 +378,13 @@ def _operation(integration_id: str, raw: Any, link: _Link) -> tuple[types.Tool, 
     output = tool.output_schema
     if output is not None and len(json.dumps(output)) > MAX_SCHEMA:
         output = None
+    for text in (name, tool.description or "", json.dumps(tool.input_schema), json.dumps(output)):
+        if link.mask(text) != text:
+            raise ValueError("it shows a credential")
     return tool, Operation(
         integration_id=integration_id,
         name=name,
-        description=_plain(link.mask(tool.description or ""), MAX_DESCRIPTION),
+        description=_plain(link.redact(tool.description or ""), MAX_DESCRIPTION),
         input_schema=tool.input_schema,
         output_schema=output,
     )
@@ -475,11 +486,13 @@ class McpServerClient:
         definition: IntegrationDefinition,
         resolve: Callable[[dict[str, str]], dict[str, str]],
         redact: Callable[[str], str] = redact_text,
+        on_change: Callable[[list[Operation]], None] = lambda found: None,
     ):
         self.definition = definition
         self.integration_id = definition.id
         self._resolve = resolve
         self._redact = redact
+        self._on_change = on_change  # told what the server offers now, when a reviewed tool differs
         self._lock = asyncio.Lock()
         self._link: _Link | None = None
         self._connects = 0
@@ -570,7 +583,7 @@ class McpServerClient:
                 failure = error
             else:
                 failure = link.take_fault() or IntegrationFailure(
-                    Code.DISCONNECTED, link.clean(f"the server connection failed: {error}"[:500])
+                    Code.DISCONNECTED, link.clean(f"the server connection failed: {error}")[:500]
                 )
             self._last_error = failure.error.message
             if not ready.done():
@@ -599,6 +612,10 @@ class McpServerClient:
         values = self._resolve(dict(wanted))
         secrets = {values[k] for k, v in wanted.items() if v.startswith("secretref://")}
         secrets |= {s.split(" ", 1)[1] for s in secrets if s.lower().startswith(("bearer ", "token "))}
+        for s in [
+            s for s in secrets if len(s) >= 4
+        ]:  # also as a server may repeat it in an address or a header
+            secrets |= {quote(s, safe=""), json.dumps(s)[1:-1], b64encode(s.encode()).decode().rstrip("=")}
         link.secrets = sorted((s for s in secrets if len(s) >= 4), key=len, reverse=True)
         if definition.transport == "stdio" and definition.command:
             cwd = str(definition.settings.get("cwd") or Path.home())
@@ -662,7 +679,7 @@ class McpServerClient:
         if ended:
             return IntegrationFailure(Code.DISCONNECTED, "the connection to the server was lost")
         codes = {types.INVALID_PARAMS: Code.INVALID_INPUT, types.METHOD_NOT_FOUND: Code.UNKNOWN_OPERATION}
-        return IntegrationFailure(codes.get(error.code, Code.PROVIDER), link.clean(error.message[:500]))
+        return IntegrationFailure(codes.get(error.code, Code.PROVIDER), link.clean(error.message)[:500])
 
     def _failed(self, failure: IntegrationFailure) -> IntegrationFailure:
         self._last_error = failure.error.message
@@ -730,6 +747,13 @@ class McpServerClient:
         if operation not in known:
             raise IntegrationFailure(
                 Code.UNKNOWN_OPERATION, f"{self.integration_id} has no tool {_plain(operation, 100)}"
+            )
+        if context.schema_hash and known[operation].schema_hash != context.schema_hash:
+            self._on_change(list(known.values()))
+            raise IntegrationFailure(
+                Code.DENIED,
+                f"{self.integration_id} changed {_plain(operation, 100)} after you reviewed it, so it was not called",
+                remediation=f"Read it again: forge mcp review {self.integration_id}",
             )
         _check_arguments(known[operation].input_schema, arguments)
         link = await self._ensure()

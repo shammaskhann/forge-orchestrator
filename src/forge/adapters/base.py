@@ -3,7 +3,6 @@
 import asyncio
 import json
 import re
-import shutil
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -32,7 +31,7 @@ from ..contract import (
     Usage,
     utcnow,
 )
-from ..process import OUTPUT_LIMIT, ProcResult, run_process
+from ..process import OUTPUT_LIMIT, ProcResult, program, run_process
 
 SUMMARY_CHARS = 2000
 
@@ -86,7 +85,7 @@ class Adapter:
             for folder in (local / "bin", local / "opencode/node_modules/opencode-ai/bin"):
                 if (folder / f"{name}.exe").exists():
                     return str(folder / f"{name}.exe")
-            found = shutil.which(name)
+            found = program(name)
             # .cmd shims mangle arguments, so only real executables count.
             if found and not found.lower().endswith((".cmd", ".bat", ".ps1")):
                 return found

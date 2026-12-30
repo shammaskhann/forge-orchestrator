@@ -3,6 +3,7 @@
 import asyncio
 import ctypes
 import os
+import shutil
 import subprocess
 import time
 from collections.abc import Callable
@@ -30,6 +31,27 @@ OUTPUT_LIMIT = "output limit"  # ProcResult.ended when the log cap stopped the p
 def search_path() -> str:
     """PATH plus ~/.local/bin, where uv and the engines install themselves."""
     return os.pathsep.join([os.environ.get("PATH", ""), str(Path.home() / ".local/bin")])
+
+
+def program(name: str) -> str | None:
+    """Full path of a command on PATH. Windows by itself looks in the current folder first, and that may be a
+    project with its own git.exe in it."""
+    for folder in search_path().split(os.pathsep):
+        if os.path.isabs(folder) and (found := shutil.which(os.path.join(folder, name))):
+            return found
+    return None
+
+
+def git_program() -> str:
+    global _git
+    if _git is None or not os.path.exists(_git):
+        _git = program("git")
+        if _git is None:
+            raise RuntimeError("git was not found; install Git for Windows")
+    return _git
+
+
+_git: str | None = None
 
 
 def clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:

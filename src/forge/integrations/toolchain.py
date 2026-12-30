@@ -20,7 +20,7 @@ from pydantic import BaseModel
 from ..checks import find_program
 from ..config import ProjectConfig, home, load_project
 from ..context import is_secret_path, redact
-from ..process import run_process
+from ..process import git_program, run_process
 from ..workspace import CHECK_CONFIG, MANIFESTS, PROTECTED, GitError, git, matches
 from .contract import (
     CallContext,
@@ -136,7 +136,7 @@ class RepositoryTools:
         ]  # fmt: skip
 
     async def health(self) -> Health:
-        code, out, _, _ = await asyncio.to_thread(run_bounded, ["git", "--version"], Path.cwd(), 10)
+        code, out, _, _ = await asyncio.to_thread(run_bounded, [git_program(), "--version"], Path.cwd(), 10)
         state = HealthState.DISCONNECTED if code else HealthState.HEALTHY
         return Health(state=state, version=out.strip() or None)
 
@@ -270,7 +270,7 @@ class RepositoryTools:
     ) -> ToolResult:
         if "\n" in pattern or "\0" in pattern:
             raise _fail(Code.INVALID_INPUT, "search for one line at a time")
-        argv = ["git", "-c", "core.quotepath=off", *SAFE_GIT, "grep", "--untracked", "--exclude-standard",
+        argv = [git_program(), "-c", "core.quotepath=off", *SAFE_GIT, "grep", "--untracked", "--exclude-standard",
                 "-n", "-I", "-z", "--no-color", "--no-textconv", "-P" if regex else "-F"]  # fmt: skip
         argv += ["-i"] if ignore_case else []
         # "-e" takes the next argument as the pattern even if it starts with a dash.

@@ -1,14 +1,13 @@
 """Run the setup and check commands registered for a project."""
 
 import os
-import shutil
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 from .config import Check, ProjectConfig
 from .context import redact
-from .process import run_process, search_path
+from .process import program, run_process
 
 
 @dataclass
@@ -30,7 +29,7 @@ def find_program(name: str, cwd: Path) -> str | None:
         # On Windows the file without an extension is usually the Unix script next to the .cmd one.
         endings = (".cmd", ".bat", ".exe", "") if os.name == "nt" else ("",)
         return next((str(p) for e in endings if (p := cwd / (name + e)).is_file()), None)
-    if found := shutil.which(name, path=search_path()):
+    if found := program(name):
         return found
     return find_program(f"./{WRAPPERS[name]}", cwd) if name in WRAPPERS else None
 

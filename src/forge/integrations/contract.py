@@ -271,6 +271,7 @@ class CallContext(Contract):
     timeout_seconds: float = Field(60, gt=0)
     max_result_bytes: int = Field(256 * 1024, gt=0)
     idempotency_key: str = ""
+    schema_hash: str = ""  # of the tool as it was reviewed; a live tool that differs must not be called
     workspace: str | None = None  # the task's own worktree, for repository tools
 
 
