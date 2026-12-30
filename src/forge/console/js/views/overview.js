@@ -1,7 +1,7 @@
 // Home: say what to build, see what FORGE is doing, and what it needs from you.
 import { el, when, agentName, short } from "../dom.js";
 import { button, empty, icon, link, pill, stamp, table, confirm, meter } from "../kit.js";
-import { post, remember, demo } from "../data.js";
+import { get as fetchNow, post, remember, demo } from "../data.js";
 import { createFloor, doing } from "../floor.js";
 import { composer } from "../talk.js";
 import { openProject } from "../project.js";
@@ -17,21 +17,24 @@ export { headline };
 export default {
   every: demo ? 700 : 1500, typing: true,
   async load(ctx, get) {
-    const [o, projects, integrations] = await Promise.all([get("overview"), get("projects"), get("integrations")]);
+    // Projects and integrations change seldom, so they are not asked for with every beat.
+    if (!ctx.slow || Date.now() - ctx.slow.at > 10000) { const [projects, integrations] = await Promise.all([get("projects"), get("integrations")]); ctx.slow = { at: Date.now(), projects, integrations }; }
+    const o = await get("overview"), { projects, integrations } = ctx.slow;
     return { o, projects, integrations, flow: o.featured ? await get("workflow/" + o.featured) : null };
   },
   mount(box, ctx) {
     let data = null; const chosen = () => data.projects.find((p) => p.id === +remember("project")) || data.projects[0];
-    const pick = el("select", { "aria-label": "Project", onchange: () => remember("project", +pick.value) }), sub = el("div", { class: "ask-bar" }, pick, button("Open another project", () => openProject(ctx), "quiet"));
+    const pick = el("select", { "aria-label": "Project", onchange: () => remember("project", +pick.value) }), kind = el("select", { "aria-label": "Kind of work" }, el("option", { value: "" }, "FORGE picks the kind of work")), sub = el("div", { class: "ask-bar" }, pick, kind, button("Open another project", () => openProject(ctx), "quiet"));
     const box2 = composer({ rows: 2, placeholder: "What should FORGE build? Paste or drop images and files here.", before: sub, send: async (text, files) => {
       const p = chosen(); if (!p) { openProject(ctx); return false; }
-      const made = await post("run", { project: p.id, text, files });
-      if (made.uncommitted) { confirm({ title: "Save your work first", operation: "Commit these files", target: p.name, riskClass: "write_local", effect: "Agents start from your last commit, and these files are not in it yet.", preview: made.uncommitted.join("\n"), label: "Commit and start", run: async () => { await post(`project/${p.id}/commit`, {}); const again = await post("run", { project: p.id, text, files }); box2.clear(); ctx.go("/workflows/" + again.id); } }); return false; }
+      const made = await post("run", { project: p.id, text, files, template: kind.value });
+      if (made.uncommitted) { confirm({ title: "Save your work first", operation: "Commit these files", target: p.name, riskClass: "write_local", effect: "Agents start from your last commit, and these files are not in it yet.", preview: made.uncommitted.join("\n"), label: "Commit and start", run: async () => { await post(`project/${p.id}/commit`, {}); const again = await post("run", { project: p.id, text, files, template: kind.value }); box2.clear(); ctx.go("/workflows/" + again.id); } }); return false; }
       ctx.go("/workflows/" + made.id);
     } });
     const title = el("h1"), line = el("p"), floor = createFloor({ compact: true, onpick: (n) => ctx.go(`/workflows/${data.flow.card.id}${n.id ? "?task=" + n.id : ""}`) }), stats = el("div", { class: "stats" });
     const hero = el("section", { class: "hero" }, el("header", {}, el("div", { class: "say", "aria-live": "polite" }, title, line), stats), floor.root), start = el("section", { class: "start" }), side = el("div", { class: "homegrid" });
     box.append(hero, start, side);
+    fetchNow("templates").then((all) => kind.append(...all.map((t) => el("option", { value: t.id, title: t.description }, t.name + (t.writes.length < 3 ? ` (changes only ${t.writes.join(" and ")})` : ""))))).catch(() => (kind.hidden = true));
     if (ctx.query.new) setTimeout(() => box2.text.focus(), 50);
     return { update(d) {
       data = d; const { o, flow } = d;

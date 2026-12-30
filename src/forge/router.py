@@ -25,9 +25,9 @@ class Router:
         db: DB,
         adapters: dict[str, Adapter],
         cooldown_minutes: int,
-        off: Callable[[], dict[str, str]] = dict,
+        off: Callable[[int | None], dict[str, str]] = lambda project_id: {},
     ):
-        """`off` names the engines the user has switched off as an integration, and why."""
+        """`off` names the engines that may not be used for a project, and why."""
         self.db, self.adapters, self.cooldown, self.off = db, adapters, cooldown_minutes, off
 
     def cooling(self, engine: str) -> bool:
@@ -44,11 +44,11 @@ class Router:
         wait = timedelta(minutes=self.cooldown) if said is None else timedelta(seconds=said)
         return datetime.now(UTC) < datetime.fromisoformat(row["ended_at"]) + wait
 
-    def _blocker(self, agent: Agent, name: str) -> str | None:
+    def _blocker(self, agent: Agent, name: str, off: dict[str, str]) -> str | None:
         adapter = self.adapters.get(name)
         if adapter is None or not adapter.config.enabled:
             return "disabled"
-        if why := self.off().get(name):
+        if why := off.get(name):
             return why
         if agent.writes and not adapter.can_write:
             return "read-only engine"
@@ -58,24 +58,38 @@ class Router:
             return "rate limit reached recently"
         return None
 
-    def explain(self, agent: Agent, avoid: set[str] = frozenset()) -> list[RouteChoice]:
+    def explain(
+        self, agent: Agent, avoid: set[str] = frozenset(), project_id: int | None = None
+    ) -> list[RouteChoice]:
         """Every engine of the agent in the order it would be tried. `avoid` sorts last."""
-        choices = []
+        choices, off = [], self.off(project_id)
         for place, name in enumerate(agent.engines):
-            blocker = self._blocker(agent, name)
+            blocker = self._blocker(agent, name, off)
             role = "preferred" if place == 0 else "fallback"
             if name in avoid:
                 role += ", tried last because it did the work under review"
             choices.append(RouteChoice(name, blocker is None, blocker or role))
         return sorted(choices, key=lambda c: c.engine in avoid)
 
-    def candidates(self, agent: Agent, avoid: set[str] = frozenset()) -> tuple[list[Adapter], list[str]]:
+    def candidates(
+        self, agent: Agent, avoid: set[str] = frozenset(), project_id: int | None = None
+    ) -> tuple[list[Adapter], list[str]]:
         """Usable engines in order, and why the others were skipped."""
-        choices = self.explain(agent, avoid)
+        return self.usable(self.explain(agent, avoid, project_id))
+
+    def usable(self, choices: list[RouteChoice]) -> tuple[list[Adapter], list[str]]:
         usable = [self.adapters[c.engine] for c in choices if c.eligible]
         return usable, [f"{c.engine}: {c.reason}" for c in choices if not c.eligible]
 
-    def record(self, agent: Agent, avoid, run_id: str, task_id: int | None, chosen: str, tried: list) -> None:
+    def record(
+        self,
+        choices: list[RouteChoice],
+        agent: Agent,
+        run_id: str,
+        task_id: int | None,
+        chosen: str,
+        tried: list,
+    ) -> None:
         """Keep why this engine got the work and the others did not."""
         failed = dict(tried)
         self.db.insert(
@@ -87,6 +101,6 @@ class Router:
                     "id": c.engine, "kind": "agent_runtime", "eligible": c.eligible and c.engine not in failed,
                     "reason": f"it failed: {failed[c.engine]}" if c.engine in failed else c.reason,
                 }
-                for c in self.explain(agent, avoid)
+                for c in choices
             ]),
         )  # fmt: skip

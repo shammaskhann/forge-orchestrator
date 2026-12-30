@@ -53,7 +53,7 @@ $s.FullName
 def create_shortcut() -> str:
     target = Path(sys.executable).with_name("pythonw.exe")
     env = os.environ | {
-        "FORGE_TARGET": str(target), "FORGE_ROOT": str(ROOT), "FORGE_ICON": str(ROOT / "src/forge/ui/forge.ico"),
+        "FORGE_TARGET": str(target), "FORGE_ROOT": str(ROOT), "FORGE_ICON": str(ROOT / "src/forge/console/forge.ico"),
     }  # fmt: skip
     p = subprocess.run(
         ["powershell", "-NoProfile", "-Command", _SHORTCUT],

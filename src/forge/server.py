@@ -15,27 +15,30 @@ import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlsplit
+from uuid import uuid4
 
 import psutil
 from pydantic import ValidationError
 
-from . import projects, view
+from . import api, demo, desk, live, projects, templates, view
 from .config import home, load_settings
+from .context import redact
 from .db import DB
 from .doctor import engine_status
 from .engine import ForgeError, Orchestrator
+from .integrations.contract import IntegrationFailure
 from .models import Status
 from .registry import RegistryError
 from .state import IllegalTransition
 from .workspace import GitError
 
-UI = Path(__file__).parent / "ui"
-PAGES = {
-    "/": ("index.html", "text/html"),
-    "/app.css": ("app.css", "text/css"),
-    "/app.js": ("app.js", "text/javascript"),
-    "/icon.svg": ("icon.svg", "image/svg+xml"),
-}
+UI = Path(__file__).parent / "console"
+_KINDS = {".css": "text/css", ".js": "text/javascript", ".svg": "image/svg+xml"}
+PAGES = {"/": ("index.html", "text/html")} | {  # a fixed list, so no address can lead anywhere else
+    f"/{p.relative_to(UI).as_posix()}": (p.relative_to(UI).as_posix(), _KINDS[p.suffix])
+    for p in sorted(UI.rglob("*")) if p.suffix in _KINDS
+}  # fmt: skip
 PORT = 4747
 MAX_BODY = 45 * 2**20
 MAX_FILES, MAX_FILE = 10, 10 * 2**20
@@ -55,6 +58,7 @@ class App:
 
     def __init__(self):
         self.engines: tuple[float, list[dict]] | None = None
+        self.indexed = False
         self.lock = threading.Lock()  # one change at a time
 
     def launch(self, run_id: str) -> None:
@@ -65,23 +69,36 @@ class App:
                 stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=home(), creationflags=_HIDDEN,
             )  # fmt: skip
 
-    def get(self, parts: list[str], db: DB, orc: Orchestrator):
+    def get(self, parts: list[str], query: dict[str, str], db: DB, orc: Orchestrator):
+        if not self.indexed:  # once per start: a new install has no tool lists yet
+            with self.lock:
+                if not self.indexed:
+                    orc.integrations.refresh()
+                    self.indexed = True
         match parts:
-            case ["state"]:
-                return view.state(db, orc)
             case ["engines"]:
                 if self.engines is None or time.time() - self.engines[0] > 300:
                     self.engines = (time.time(), engine_status(orc.settings))
                 return self.engines[1]
-            case ["routing"]:
-                return view.routing(orc)
-            case ["run", run_id]:
-                return view.run_detail(db, orc, run_id)
-            case ["run", run_id, "metrics"]:
-                orc.row(run_id)  # an unknown run is an error, not an empty table
-                return view.metrics(db, run_id)
-            case ["run", run_id, "activity"]:
-                return view.activity(db, run_id)
+            case [name] if name in live.BUILDERS:
+                return _plain(live.BUILDERS[name](orc))
+            case ["workflow", run_id]:
+                return _plain(live.workflow(orc, run_id))
+            case ["repository", project]:
+                return _plain(live.repository(orc, self._project(db, project)["id"]))
+            case ["analytics"]:
+                return _plain(live.analytics(orc, max(0, min(int(query.get("days") or 0), 3650))))
+            case ["log", attempt]:
+                return live.log(orc, int(attempt))
+            case ["audit", "export"]:
+                return live.audit_export(orc)
+            case ["templates"]:
+                return [
+                    {"id": t.id, "name": t.name, "description": t.description, "writes": t.writes}
+                    for t in templates.load().values()
+                ]
+            case ["demo"]:
+                return demo.responses()
             case ["run", run_id, "diff"]:
                 return {"diff": view.diff(orc, run_id)}
         raise LookupError
@@ -93,6 +110,18 @@ class App:
         ]:  # outside the lock: the dialog stays open for as long as the user likes
             p = subprocess.run([sys.executable, "-c", _PICK], capture_output=True, creationflags=_HIDDEN)
             return {"path": p.stdout.decode("utf-8", "replace").strip()}
+        match (
+            parts
+        ):  # these wait for a server or a service, and the gateway and the registry guard themselves
+            case ["integration", id, "test" | "call" as action]:
+                orc.integrations.refresh()
+                return desk.integration(orc, id, action, body)
+            case ["approval", ref, "approve" | "reject" as answer] if ref.startswith("tool:"):
+                return desk.approval(
+                    orc, ref, answer == "approve", _text(body, "comment"), _text(body, "confirm")
+                )[0]
+            case ["routing", "preview"]:
+                return desk.route(orc, body)
         with self.lock:
             match parts:
                 case ["project", "inspect"]:
@@ -118,11 +147,36 @@ class App:
                     text = str(body["text"]).strip()
                     if not text:
                         raise ForgeError("describe what you want built")
-                    run_id = orc.create_run(project, text, _files(body))
+                    run_id = orc.create_run(
+                        project, text, _files(body), template=_text(body, "template") or None
+                    )
                     self.launch(run_id)
                     return {"id": run_id}
                 case ["run", run_id, action]:
                     return self._act(orc, run_id, action, body)
+                case ["approval", ref, "approve" | "reject" as answer]:
+                    self._free(orc, _run_asked(db, ref))
+                    said, go_on = desk.approval(orc, ref, answer == "approve", _text(body, "comment"), "")
+                    if go_on and orc.row(go_on)["status"] == Status.RUNNING:
+                        self.launch(go_on)
+                    return said
+                case ["agent", id, action]:
+                    return desk.agent(orc, id, action, body)
+                case ["integration", "check"]:
+                    return {"yaml": orc.integrations.draft(desk.definition(body))}
+                case ["integration", "add"]:
+                    return {"id": orc.integrations.add(desk.definition(body))}
+                case ["integration", id, action]:
+                    orc.integrations.refresh()
+                    return desk.integration(orc, id, action, body)
+                case ["secret", "revoke"]:
+                    orc.integrations.secrets.revoke(str(body["ref"]))
+                    return {}
+                case ["settings"]:
+                    return desk.setting(str(body["key"]), body["value"])
+                case ["worktree", "remove"]:
+                    project = self._project(db, body["project"])
+                    return desk.remove_copy(orc, project, str(body.get("run") or ""), str(body["task"]))
         raise LookupError
 
     def _project(self, db: DB, number):
@@ -179,6 +233,23 @@ class App:
         if go_on and orc.row(run_id)["status"] == Status.RUNNING:
             self.launch(run_id)
         return {}
+
+
+def _run_asked(db: DB, ref: str) -> str | None:
+    row = db.one("SELECT run_id FROM approvals WHERE id = ?", ref.partition(":")[2])
+    return row["run_id"] if row else None
+
+
+def _text(body: dict, key: str) -> str:
+    return str(body.get(key) or "").strip()
+
+
+def _plain(found):
+    return (
+        [f.model_dump(mode="json") for f in found]
+        if isinstance(found, list)
+        else found.model_dump(mode="json")
+    )
 
 
 def _files(body: dict) -> list[tuple[str, bytes]]:
@@ -238,6 +309,9 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, code: int, data) -> None:
         self._send(code, json.dumps(data).encode(), "application/json")
 
+    def _refuse(self, status: int, code: str, message: str, **more) -> None:
+        self._json(status, api.ApiError(code=code, message=message, **more).model_dump(mode="json"))
+
     def _allowed(self) -> bool:
         port = self.server.server_port
         return self.headers.get("Host") in (f"127.0.0.1:{port}", f"localhost:{port}")
@@ -250,8 +324,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _handle(self, method: str) -> None:
         if not self._allowed():
-            return self._json(403, {"error": "forbidden"})
-        path = self.path.split("?")[0]
+            return self._refuse(403, "forbidden", "This address does not belong to FORGE")
+        address = urlsplit(self.path)
+        path = address.path
         if method == "GET" and path in PAGES:
             name, kind = PAGES[path]
             body = (UI / name).read_bytes().replace(b"%TOKEN%", self.server.token.encode())
@@ -260,34 +335,43 @@ class Handler(BaseHTTPRequestHandler):
         if not path.startswith("/api/") or not secrets.compare_digest(
             token.encode(), self.server.token.encode()
         ):
-            return self._json(403, {"error": "forbidden"})
+            return self._refuse(403, "forbidden", "Only FORGE's own window may ask this")
         self.server.last_request = time.monotonic()
         db = None
         try:
             body = self._body() if method == "POST" else {}
             db = DB(home() / "forge.db")
             orc = Orchestrator(db, load_settings(), say=lambda message: None)
-            parts = path.removeprefix("/api/").split("/")
+            parts = [unquote(p) for p in path.removeprefix("/api/").split("/")]
             result = (
-                self.server.app.get(parts, db, orc)
+                self.server.app.get(parts, {k: v[-1] for k, v in parse_qs(address.query).items()}, db, orc)
                 if method == "GET"
                 else self.server.app.post(parts, body, db, orc)
             )
             self._json(200, result)
         except LookupError as e:
-            self._json(400 if e.args else 404, {"error": f"missing {e}" if e.args else "not found"})
+            if e.args:
+                self._refuse(400, "invalid_input", f"missing {e}")
+            else:
+                self._refuse(404, "not_found", "FORGE has nothing here")
         except ValidationError as e:
             problems = "; ".join(f"{'.'.join(map(str, x['loc']))}: {x['msg']}" for x in e.errors()[:5])
-            self._json(400, {"error": problems})
-        except (ForgeError, IllegalTransition, GitError, RegistryError) as e:
-            self._json(409, {"error": str(e)})
+            self._refuse(400, "invalid_input", problems)
+        except IntegrationFailure as e:
+            self._json(409, desk.refused(e).model_dump(mode="json"))
+        except (ForgeError, IllegalTransition, GitError, RegistryError, templates.TemplateError) as e:
+            self._refuse(409, "conflict", str(e))
         except (ValueError, TypeError, AttributeError) as e:
-            self._json(400, {"error": f"bad request: {e}"})
+            self._refuse(400, "invalid_input", f"bad request: {e}")
         except ConnectionError:
             pass  # the window was closed
         except Exception as e:
             traceback.print_exc()
-            self._json(500, {"error": f"FORGE hit an internal error: {e}"})
+            mark = uuid4().hex[:12]
+            print(f"that was error {mark}", file=sys.stderr)
+            self._refuse(
+                500, "internal", f"FORGE hit an internal error: {redact(str(e))}", correlation_id=mark
+            )
         finally:
             if db:
                 db.close()

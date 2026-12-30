@@ -13,8 +13,19 @@ import yaml
 from pydantic import ValidationError
 from rich.table import Table
 
-from . import view
+from . import templates, view
 from .adapters import all_adapters
+from .cli_integration import (
+    connector_app,
+    integration_app,
+    mcp_app,
+    provider_app,
+    repo_app,
+    runtime_app,
+    secret_app,
+    show_failure,
+    tool_app,
+)
 from .cli_registry import agent_app, registry_app, skill_app
 from .cli_workflow import (
     approve_run,
@@ -36,6 +47,7 @@ from .config import Check, ProjectConfig, home, load_project, load_settings
 from .db import DB
 from .doctor import engine_status
 from .engine import ForgeError, drive
+from .integrations.contract import IntegrationFailure
 from .lint import check_project
 from .projects import check, project_stack, register
 from .registry import Registry, RegistryError, load_agents
@@ -60,6 +72,14 @@ app.add_typer(project_app, name="project")
 app.add_typer(context_app, name="context")
 app.add_typer(workflow_app, name="workflow")
 app.add_typer(task_app, name="task")
+app.add_typer(integration_app, name="integration")
+app.add_typer(mcp_app, name="mcp")
+app.add_typer(connector_app, name="connector")
+app.add_typer(provider_app, name="provider")
+app.add_typer(runtime_app, name="runtime")
+app.add_typer(repo_app, name="repo")
+app.add_typer(tool_app, name="tool")
+app.add_typer(secret_app, name="secret")
 for stream in (sys.stdout, sys.stderr):
     if hasattr(stream, "reconfigure"):
         stream.reconfigure(encoding="utf-8", errors="replace")
@@ -87,13 +107,17 @@ def init(path: Path = typer.Argument(Path("."), help="A git repository")):
 
 
 @app.command()
-def run(request: str, project: Path = typer.Option(Path("."), help="The project's folder")):
+def run(
+    request: str,
+    project: Path = typer.Option(Path("."), help="The project's folder"),
+    template: str = typer.Option(None, help="The kind of work; see `forge workflow templates`"),
+):
     """Start a workflow from a plain-language request."""
     db, orc = open_forge()
     row = db.one("SELECT * FROM projects WHERE path = ?", str(repo_of(project)))
     if row is None:
         raise ForgeError("this repository is not registered; run `forge init` in it first")
-    drive_on(orc, orc.create_run(row, request))
+    drive_on(orc, orc.create_run(row, request, template=template))
 
 
 @app.command()
@@ -453,8 +477,19 @@ def work(run_id: str):
 def main() -> None:
     try:
         app()
-    except (ForgeError, IllegalTransition, GitError, RegistryError, ValidationError, FileNotFoundError) as e:
+    except (
+        ForgeError,
+        IllegalTransition,
+        GitError,
+        RegistryError,
+        ValidationError,
+        FileNotFoundError,
+        templates.TemplateError,
+    ) as e:
         say(f"error: {e}")
+        sys.exit(1)
+    except IntegrationFailure as e:
+        show_failure(e)
         sys.exit(1)
 
 

@@ -8,7 +8,8 @@ import difflib
 import json
 import re
 from collections.abc import Collection, Mapping
-from dataclasses import dataclass, field
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PureWindowsPath
 from typing import Any, Literal
 
@@ -320,11 +321,30 @@ class IntegrationRegistry:
         self.builtin = builtin or ROOT / "config" / "integrations"
         self.global_dir = global_dir or home() / "integrations"
         self.adapters, self.agents = adapters, agents
-        # The table has no column for an operation's target and scopes, so they are remembered here.
+        self._held: dict[int | None, _Loaded] | None = None
 
     # ---- reading
 
+    @contextmanager
+    def still(self):
+        """Read each file only once until the end of the block, for questions that belong together."""
+        outer, self._held = self._held, self._held if self._held is not None else {}
+        try:
+            yield
+        finally:
+            self._held = outer
+
     def _base(self) -> _Loaded:
+        if self._held is None:
+            return self._read_base()
+        if None not in self._held:
+            self._held[None] = self._read_base()
+        found = self._held[None]
+        return replace(  # callers narrow what they get
+            found, definitions=dict(found.definitions), off=dict(found.off), problems=list(found.problems)
+        )
+
+    def _read_base(self) -> _Loaded:
         loaded, merged = _Loaded(), {}
         for layer, folder in (("builtin", self.builtin), ("global", self.global_dir)):
             here: set[str] = set()
@@ -370,6 +390,13 @@ class IntegrationRegistry:
                         loaded.problems.append(Problem(loaded.sources[id][1], id, message, "warning"))
 
     def _load(self, project_id: int | None = None) -> _Loaded:
+        if self._held is None or not project_id:
+            return self._read_project(project_id)
+        if project_id not in self._held:
+            self._held[project_id] = self._read_project(project_id)
+        return self._held[project_id]
+
+    def _read_project(self, project_id: int | None) -> _Loaded:
         loaded = self._base()
         row = self.db.one("SELECT path FROM projects WHERE id = ?", project_id) if project_id else None
         if row is None:

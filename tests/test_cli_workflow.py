@@ -133,3 +133,11 @@ def test_run_from_before_the_audit_trail(project, cli):
     assert "no data waiting" in cli("workflow", "status", run_id)
     assert "no audit events" in cli("workflow", "events", run_id)
     assert "attempt" not in cli("workflow", "inspect", run_id, code=1)
+
+
+def test_a_kind_of_work_can_be_named(project, cli):
+    assert "release-readiness: " in cli("workflow", "templates")
+    cli("workflow", "create", "--project", "p", "--request", "x", "--template", "nope", code=1)
+    out = cli("workflow", "create", "--project", "p", "--request", "x", "--template", "tests")
+    run_id = re.search(r"run (\S+) created", out)[1]
+    assert project.run(run_id)["template"].startswith("tests@")

@@ -42,7 +42,7 @@ export function at(flow, now) {
     revisions: flow.revisions.filter((r) => past(r.created_at)), artifacts: flow.artifacts.filter((a) => past(a.created_at)),
     conversation: flow.conversation.filter((m) => past(m.at)).map((m) => { const a = approvals.find((x) => x.kind === m.ask && T(x.created_at) === T(m.at)); return a ? { ...m, decision: a.status } : m; }),
     plan: planned ? flow.plan : null, design: tasks.some((t) => t.kind === "design" && t.status === "succeeded") ? flow.design : null,
-    review: tasks.some((t) => t.kind === "review" && t.status === "succeeded") ? flow.review : null, checks: gates.some((g) => g.gate === "checks") ? flow.checks.map((c) => ({ ...c, passed: gates.filter((g) => g.name === c.name).at(-1)?.passed ?? c.passed })) : [],
+    review: tasks.some((t) => t.kind === "review" && t.status === "succeeded") ? flow.review : null, checks: gates.some((g) => flow.checks.some((c) => c.name === g.name)) ? flow.checks.map((c) => ({ ...c, passed: gates.filter((g) => g.name === c.name).at(-1)?.passed ?? c.passed })) : [],
     report: ask?.kind === "delivery" ? flow.report : null, waiting_for: ask?.kind || null, can: ask ? (ask.kind === "delivery" ? ["accept", "merge", "reject", "cancel"] : ["approve", "reject", "cancel"]) : ["pause", "cancel"],
     card: { ...flow.card, status: state, stage, done: finished, total: tasks.length, needs_you: !!ask, attempts: attempts.length, retries: attempts.filter((a) => a.attempt > 1).length, revision: revision?.revision || 0,
       current: ask ? ask.title : busy[0]?.title || (tasks.length ? "Between tasks" : "Planning"), updated_at: events.at(-1)?.at || flow.card.created_at },

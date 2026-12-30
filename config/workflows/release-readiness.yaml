@@ -1,0 +1,10 @@
+id: release-readiness
+name: Release readiness
+description: Check whether the project can be released, and what is missing
+words: [release, releasing, shipping, readiness, launch]
+writes: [docs]
+guidance: |
+  One documentation task writes docs/RELEASE_READINESS.md: a verdict of ready or not ready, then the evidence for each
+  point: build and tests, version and changelog, configuration and secrets, dependencies, migrations, error handling,
+  documentation, and how to go back.
+  A point without evidence counts as not ready. Nothing is released, tagged, pushed or deployed.

@@ -134,13 +134,15 @@ class ExecutionService:
 
         The caller has queued the task. On success it is left in `validating`, for the caller to accept.
         """
-        engines, problems = self.router.candidates(work.agent, work.avoid)
+        project = int(work.project_id) if work.project_id.isdigit() else None
+        choices = self.router.explain(work.agent, work.avoid, project)
+        engines, problems = self.router.usable(choices)
         settings = self._limits(work)
         waiting, tried = False, []
         for place, engine in enumerate(engines):
             first, history = work.prompt + self._schema_text(engine, work), []
             self.router.record(
-                work.agent, work.avoid, work.workflow_run_id, work.task_row_id, engine.name, tried
+                choices, work.agent, work.workflow_run_id, work.task_row_id, engine.name, tried
             )
             prompt = first
             while True:

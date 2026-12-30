@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from . import prompts, report
+from . import prompts, report, templates
 from .adapters.antigravity import write_context
 from .contract import ErrorCategory, Handoff, TaskCheck, TaskResult
 from .definitions import Agent, Work
@@ -373,6 +373,23 @@ class Steps:
 
     # ---- fix rounds
 
+    def _allowed_areas(self, run, task, areas: dict[str, str]) -> dict[str, str]:
+        """A workflow that may not change code or tests keeps to that, also when something is wrong with them."""
+        template = templates.of(run)
+        if template is None or not (outside := [a for a in areas if a not in template.writes]):
+            return areas
+        if task["kind"] == "triage":
+            cause = " ".join(areas[outside[0]].split())[:600]
+            raise Blocked(
+                f"the checks fail because of the {' and '.join(outside)}, which this workflow ({template.name}) may not "
+                f"change. {cause}", "test_failure"
+            )  # fmt: skip
+        # A reviewer or the owner speaks about what was delivered, so whoever wrote that puts it right.
+        home = next(a for a in ("docs", "tests", "code") if a in template.writes)
+        kept = {a: text for a, text in areas.items() if a in template.writes}
+        kept[home] = "\n".join([*filter(None, [kept.get(home)]), *(areas[a] for a in outside)])
+        return kept
+
     def _fixer(self, run, area: str) -> str:
         """Who repairs code, tests or docs: the agent that wrote them, if only one did."""
         orc = self.orc
@@ -388,6 +405,7 @@ class Steps:
     def _fixes(self, run, task, areas: dict[str, str]) -> dict:
         """The next revision of the graph: one fix for each agent, then the checks, review and report again."""
         orc, run_id, nodes = self.orc, run["id"], []
+        areas = self._allowed_areas(run, task, areas)
         first = orc.graphs.next_number(run_id, "fix")
         texts: dict[str, tuple[str, str]] = {}
         for area, text in areas.items():

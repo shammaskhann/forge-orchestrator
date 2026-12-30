@@ -18,7 +18,7 @@ from pathlib import Path
 import psutil
 from pydantic import BaseModel
 
-from . import prompts, report
+from . import prompts, report, templates
 from .adapters import Adapter, all_adapters
 from .adapters.antigravity import write_context
 from .checks import CheckResult, run_checks
@@ -170,9 +170,19 @@ class Orchestrator:
         self.db.update("workflow_runs", run_id, attachments=json.dumps(names))
 
     def create_run(
-        self, project, request: str, files: list[tuple[str, bytes]] = (), *, draft: bool = False
+        self,
+        project,
+        request: str,
+        files: list[tuple[str, bytes]] = (),
+        *,
+        draft: bool = False,
+        template: str | None = None,
     ) -> str:
-        """Record a request. Unless it is a draft, it is ready to be driven."""
+        """Record a request. Unless it is a draft, it is ready to be driven.
+
+        Without a template, one is chosen before the work is planned.
+        """
+        chosen = templates.get(template) if template else None
         repo = Path(project["path"])
         cfg = with_usual_tests(ProjectConfig.model_validate_json(project["config"]), repo)
         if git(repo, "status", "--porcelain").strip():
@@ -184,9 +194,11 @@ class Orchestrator:
             self.db.insert(
                 "workflow_runs", id=run_id, project_id=project["id"], request=request, stage=Stage.PLAN,
                 status=Status.DRAFT, base_sha=head(repo, cfg.base_branch), config=cfg.model_dump_json(),
-                created_at=now(), updated_at=now(),
+                created_at=now(), updated_at=now(), **_template_values(chosen),
             )  # fmt: skip
             self.state.event(run_id, "workflow_created", actor="user", project=project["name"])
+            if chosen:
+                self.state.event(run_id, "template_chosen", actor="user", template=chosen.stamp)
             if not draft:
                 self.state.workflow(run_id, Status.RUNNING, actor="user")
         self.attach(run_id, files)
@@ -476,7 +488,7 @@ class Orchestrator:
         run, asked = self.row(run_id), self.pending(run_id)
         if asked is None or asked["kind"] != "plan":
             raise ForgeError(f"run {run_id} has no plan waiting for approval, so it cannot be edited")
-        writers = self._writers(self.registry_for(run))
+        writers = self._writers(self.registry_for(run), template=templates.of(run))
         schema = self._plan_model(writers, PlanTask)
         plan = schema.model_validate(data)
         if plan.open_questions:
@@ -496,10 +508,10 @@ class Orchestrator:
             capabilities=registry.capabilities, agents=registry.agents,
         )  # fmt: skip
 
-    def _writers(self, registry: Registry, stack=()) -> list[Agent]:
+    def _writers(self, registry: Registry, stack=(), template=None) -> list[Agent]:
         return [
             a for a in registry.agents.values()
-            if a.writes and not (a.project_types and stack and not set(a.project_types) & set(stack))
+            if a.writes and (template is None or a.writes in template.writes) and not (a.project_types and stack and not set(a.project_types) & set(stack))
         ]  # fmt: skip
 
     def _plan_model(self, writers: list[Agent], base: type = AskedTask) -> type[Plan]:
@@ -569,6 +581,7 @@ class Orchestrator:
             raise
         finally:
             alive.cancel()
+            await self.integrations.close()
             self._release(run_id)
         return self.row(run_id)["status"]
 
@@ -996,14 +1009,26 @@ class Orchestrator:
         cwd = ws.ensure_main(run["base_sha"])
         already_failing = await self._baseline(run, ws)
         registry, stack = self.registry_for(run), project_stack(self.config(run), cwd)
-        writers = self._writers(registry, stack)
+        template = await self._template(run)
+        writers = self._writers(registry, stack, template)
         schema = self._plan_model(writers)
         if plan := self._earlier_plan(run, schema):
             return self._propose(run, plan, writers, "forge")
         pack = self.context(run, cwd, run["request"])
-        prompt = prompts.plan(run, self.config(run), already_failing, pack, repo_map(cwd), writers)
+        prompt = prompts.plan(run, self.config(run), already_failing, pack, repo_map(cwd), writers, template)
         done = await self.steps.ask(run, None, "plan", prompt, cwd, schema=schema, pack=pack)
         self._propose(run, self._assign(run, done.data, registry, stack), writers, "planner")
+
+    async def _template(self, run) -> templates.Template | None:
+        """The kind of work this is. A run that named none gets one now, and keeps it."""
+        if run["template"]:
+            return templates.of(run)
+        chosen, why = await templates.choose(run["request"], self.integrations, self.db, run["id"])
+        with self.db.tx():
+            self.db.update("workflow_runs", run["id"], **_template_values(chosen))
+            self.state.event(run["id"], "template_chosen", template=chosen.stamp, why=why)
+        self.note(run["id"], "plan", f"workflow: {chosen.name} ({why})")
+        return chosen
 
     def _earlier_plan(self, run, schema: type[Plan]) -> Plan | None:
         """A plan the user approved before for the same request, code and settings. It costs no tokens."""
@@ -1011,8 +1036,8 @@ class Orchestrator:
             return None
         row = self.db.one(
             """SELECT id, plan FROM workflow_runs WHERE project_id = ? AND request = ? AND base_sha = ? AND config = ?
-               AND trim(notes) = '' AND attachments = '[]' AND graph_version > 0 AND id != ? ORDER BY created_at DESC""",
-            run["project_id"], run["request"], run["base_sha"], run["config"], run["id"],
+               AND template = ? AND trim(notes) = '' AND attachments = '[]' AND graph_version > 0 AND id != ? ORDER BY created_at DESC""",
+            run["project_id"], run["request"], run["base_sha"], run["config"], self.row(run["id"])["template"], run["id"],
         )  # fmt: skip
         if row is None:
             return None
@@ -1100,6 +1125,15 @@ class Orchestrator:
         if run["fix_round"] < self.settings.max_fix_rounds:
             return ""
         return f"{problem} after {run['fix_round']} fix rounds. `forge resume --more-fixes` allows more"
+
+
+def _template_values(template: templates.Template | None) -> dict:
+    if template is None:
+        return {}
+    return {
+        "template": template.stamp,
+        "tools": None if template.tools is None else json.dumps(template.tools),
+    }
 
 
 def _name(task) -> str:

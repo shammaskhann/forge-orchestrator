@@ -7,6 +7,7 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
+from . import templates
 from .config import home, load_settings
 from .db import DB
 from .engine import REFUSED, ForgeError, Orchestrator, drive
@@ -247,10 +248,19 @@ def _show_task(db: DB, t: dict) -> None:
 # ---- forge workflow
 
 
+@workflow_app.command("templates")
+def list_templates():
+    """List the kinds of work FORGE knows, and what each may change."""
+    for t in templates.load().values():
+        say(f"{t.id}: {t.description} May change: {', '.join(t.writes)}.")
+    say(f"Your own go in {home() / 'workflows'}. Without --template, FORGE chooses from your words.")
+
+
 @workflow_app.command()
 def create(
     project: str = typer.Option(..., help="A registered project's name, or its folder"),
     request: str = typer.Option(..., help="What you want, in plain words"),
+    template: str = typer.Option(None, help="The kind of work; see `forge workflow templates`"),
 ):
     """Record a request as a draft. Nothing runs."""
     db, orc = open_forge()
@@ -259,7 +269,7 @@ def create(
         row = db.one("SELECT * FROM projects WHERE path = ?", str(repo_of(Path(project))))
     if row is None:
         raise ForgeError(f"no registered project {project!r}; run `forge init` in its folder first")
-    run_id = orc.create_run(row, request, draft=True)
+    run_id = orc.create_run(row, request, draft=True, template=template)
     say(f"Next: forge workflow plan {run_id}")
 
 

@@ -10,6 +10,7 @@ from .contract import ContextPack, Handoff
 from .envelope import Envelope, render
 from .models import Design, Plan
 from .registry import Agent
+from .templates import Template
 from .workspace import DELETE
 
 RULES = """# Working rules
@@ -84,20 +85,33 @@ def plan(
     pack: ContextPack,
     files: str,
     writers: list[Agent],
+    template: Template | None = None,
 ) -> str:
     previous = f"\n# Your previous plan\n{run['plan']}\n" if run["plan"] else ""
     checks = _list(f"{c.name}: {' '.join(c.command)}" for c in cfg.checks)
     if already_failing:
         checks += "\n\nThese already fail before any change. Plan for them, or say what the user must fix:\n"
         checks += "\n\n".join(f"## {r.name}\n{r.detail[-1500:]}" for r in already_failing)
-    return f"""{_request(run)}{previous}{_repository(pack, files)}
+    kind = (
+        f"\n# This kind of work: {template.name}\n{template.guidance}"
+        if template and template.guidance
+        else ""
+    )
+    may = {a.writes for a in writers}
+    # A template can leave out kinds of agents; the rules about them would only invite tasks nobody can take.
+    code = f"- Code tasks cannot edit tests: {', '.join(cfg.paths.tests)}.\n" if "code" in may else ""
+    tests = (
+        f"- Test tasks edit only {'those files' if code else ', '.join(cfg.paths.tests)}. They work from the "
+        "requirements and design, so they do not need to\n"
+        "  depend on the code tasks. At least one is required.\n"
+        if "tests" in may
+        else ""
+    )
+    return f"""{_request(run)}{previous}{_repository(pack, files)}{kind}
 # Your task
 Read the repository, then plan this work.
 - Use as few tasks as the work allows: usually one or two code tasks, one test task and one documentation task.
-- Code tasks cannot edit tests: {", ".join(cfg.paths.tests)}.
-- Test tasks edit only those files. They work from the requirements and design, so they do not need to
-  depend on the code tasks. At least one is required.
-- Documentation tasks edit only: {", ".join(cfg.paths.docs)}.
+{code}{tests}- Documentation tasks edit only: {", ".join(cfg.paths.docs)}.
 - Tasks that touch the same files must depend on each other. Tasks that do not may run at the same time, so list
   in files what each one will change.
 - Prefer packages the project already has. List any package that must be added in new_dependencies.

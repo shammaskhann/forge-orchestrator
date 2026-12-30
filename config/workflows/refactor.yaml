@@ -1,0 +1,9 @@
+id: refactor
+name: Refactoring
+description: Improve the structure of code without changing what it does
+words: [refactor, refactoring, restructure, clean, cleanup, simplify, rename, extract, split, deduplicate, tidy]
+guidance: |
+  What the code does from the outside must not change. Say so as the first acceptance criterion.
+  If the code to be changed has no tests, the test task comes first and records today's behaviour; the code
+  tasks depend on it.
+  Plan no new features and no new dependencies.

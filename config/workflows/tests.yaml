@@ -1,0 +1,9 @@
+id: tests
+name: Test generation
+description: Write tests for code that exists, without changing it
+words: [test, tests, testing, coverage, untested]
+writes: [tests]
+guidance: |
+  Only tests may change. Cover the behaviour that matters most and has no test yet: rules, limits, bad input and
+  failures. Each task names the behaviour it covers.
+  A test that shows a real bug is a good result: it must be reported, not adapted to the wrong behaviour.

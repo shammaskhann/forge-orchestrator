@@ -153,3 +153,15 @@ def test_names_fit_what_engines_accept(hub):
     assert tool_name(long) != tool_name(
         operation.model_copy(update={"name": "a.b" * 40 + "c", "description": "z"})
     )
+
+
+def test_calling_a_tool_risky_makes_it_ask_from_then_on(env, hub):
+    """`echo` stands on the list of tools that need no question; the user's judgement outranks that list."""
+    hub.allow("demo", "echo", RiskClass.EXTERNAL_WRITE)
+    permissions = hub.registry.effective("demo").definition.permissions
+    assert "echo" not in permissions.tools and "echo" in permissions.approval_required
+    assert hub.registry.effective("demo").enabled
+    attempt(env)
+    _, [(text, failed)] = talk(("demo__echo", {"text": "hi"}))
+    assert not failed and "owner" in text
+    assert env.db.one("SELECT COUNT(*) n FROM tool_invocations WHERE status = 'succeeded'")["n"] == 0

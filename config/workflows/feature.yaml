@@ -1,0 +1,7 @@
+id: feature
+name: New feature
+description: Add something the project cannot do yet
+words: [add, create, build, new, implement, support, introduce, feature, allow, let, make]
+guidance: |
+  Start from what the user will see or call, and plan the smallest change that delivers it whole.
+  Follow the structure and naming the project already has.

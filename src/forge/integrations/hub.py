@@ -59,7 +59,7 @@ class Integrations:
         )
         self._backends: dict[tuple[str, str], ToolBackend] = {}
         self._providers: dict[tuple[str, str], ModelProviderAdapter] = {}
-        self._off: tuple[float, dict[str, str]] | None = None
+        self._off: dict[int | None, tuple[float, dict[str, str]]] = {}
 
     @cached_property
     def secrets(self) -> WindowsSecretStore:
@@ -134,9 +134,16 @@ class Integrations:
 
     def tools_for(self, caller: Caller, writes: bool = False) -> list[tuple[Operation, Decision]]:
         """The tools this caller could call now. An agent that may not write files gets none that do."""
+        with self.registry.still():
+            return self._tools_for(caller, writes)
+
+    def _tools_for(self, caller: Caller, writes: bool) -> list[tuple[Operation, Decision]]:
         found = []
         for id, definition in self.registry.definitions_for(caller.project_id).items():
-            if definition.kind not in TOOL_KINDS:
+            if (
+                definition.kind not in TOOL_KINDS
+                or not self.registry.effective(id, caller.project_id).enabled
+            ):
                 continue
             for operation in self.registry.operations(id):
                 decision = self.decision(caller, id, operation.name)
@@ -174,17 +181,24 @@ class Integrations:
 
     # ---- runtimes
 
-    def runtimes_off(self) -> dict[str, str]:
-        """Agent runtimes that may not be used, and why. Remembered for a moment: every route asks."""
-        if self._off is None or time.monotonic() - self._off[0] > 2:
+    def runtimes_off(self, project_id: int | None = None) -> dict[str, str]:
+        """Agent runtimes that may not be used for a project, and why. Remembered for a moment: every route asks."""
+        at, off = self._off.get(project_id, (0.0, {}))
+        if not at or time.monotonic() - at > 2:
+            row = self.db.one("SELECT name FROM projects WHERE id = ?", project_id) if project_id else None
             off = {}
-            for id, definition in self.registry.definitions_for().items():
-                if definition.kind == "agent_runtime":
-                    found = self.registry.effective(id)
-                    if not found.enabled:
-                        off[id] = found.why
-            self._off = (time.monotonic(), off)
-        return self._off[1]
+            for id, definition in self.registry.definitions_for(project_id).items():
+                if definition.kind != "agent_runtime":
+                    continue
+                found = self.registry.effective(id, project_id)
+                if not found.enabled:
+                    off[id] = found.why
+                elif not definition.receives_code:
+                    off[id] = "it may not receive code"
+                elif row and not {"*", row["name"]} & set(definition.scope.projects):
+                    off[id] = f"it is not allowed for the project {row['name']}"
+            self._off[project_id] = (time.monotonic(), off)
+        return off
 
     # ---- checks the user asks for
 
@@ -212,16 +226,23 @@ class Integrations:
     def add(self, raw: dict) -> str:
         """Write a new definition to ~/.forge/integrations. It is switched off and allows no tool yet."""
         id = str(raw.get("id", ""))
-        definition = IntegrationDefinition.model_validate({**raw, "enabled": False})
+        text = self.draft(raw)
         if id in self.registry.definitions_for():
             raise IntegrationFailure(IntegrationErrorCode.CONFLICT, f"there is already an integration {id}")
-        path = self._write(id, definition.model_dump(mode="json", exclude_defaults=True))
+        path = self._write(id, yaml.safe_load(text))
         problems = [p.message for p in self.registry.problems if p.id == id and p.level == "error"]
         if problems:
             path.unlink()
             raise IntegrationFailure(IntegrationErrorCode.INVALID_INPUT, "; ".join(problems))
         self.refresh()
         return id
+
+    def draft(self, raw: dict) -> str:
+        """The file that `add` would write."""
+        definition = IntegrationDefinition.model_validate({**raw, "enabled": False})
+        return yaml.safe_dump(
+            definition.model_dump(mode="json", exclude_defaults=True), sort_keys=False, allow_unicode=True
+        )
 
     def _write(self, id: str, data: dict) -> Path:
         folder = self.registry.global_dir
@@ -244,12 +265,17 @@ class Integrations:
         found = self.registry.effective(id)
         permissions = found.definition.permissions
         level = RiskClass(risk or permissions.risk[tool])
-        if tool in (*permissions.tools, *permissions.approval_required, *permissions.denied):
+        outside = level.rank > RiskClass.WRITE_LOCAL.rank
+        if tool in (*permissions.approval_required, *permissions.denied):
+            return
+        if tool in permissions.tools and not outside:
             return
         path = self.registry.global_dir / f"{id}.yaml"
         data = (yaml.safe_load(path.read_text("utf-8")) or {}) if path.exists() else {}
         own = data.setdefault("permissions", {})
-        where = "tools" if level.rank <= RiskClass.WRITE_LOCAL.rank else "approval_required"
+        where = "approval_required" if outside else "tools"
+        if tool in permissions.tools:  # it ran without asking until now
+            own["tools"] = [t for t in permissions.tools if t != tool]
         own[where] = [*getattr(permissions, where), tool]
         own["risk"] = {k: v.value for k, v in permissions.risk.items()} | {tool: level.value}
         self._write(id, {k: v for k, v in data.items() if k != "id"})
@@ -346,4 +372,4 @@ def _runtime_health(found) -> Health:
 
 def grants_of(tools: str | None) -> list[str] | None:
     """The tools a run's workflow template allows, as stored with the run. None: no extra limit."""
-    return None if not tools else json.loads(tools)
+    return None if tools is None else json.loads(tools)

@@ -1,0 +1,9 @@
+id: onboarding
+name: Repository onboarding
+description: Explain an unfamiliar repository in one document
+words: [onboard, onboarding, overview, unfamiliar]
+writes: [docs]
+guidance: |
+  One documentation task writes docs/ONBOARDING.md: what the project does, how it is built, run and tested, its main
+  parts and how they work together, its conventions, and where to start for common changes.
+  Name the files each statement comes from. List what is unclear or risky at the end. Keep it under two pages.

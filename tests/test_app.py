@@ -11,7 +11,7 @@ import psutil
 import pytest
 from conftest import GOOD, plan, task
 
-from forge import projects
+from forge import live, projects, view
 from forge import server as server_module
 from forge.activity import read_activity
 from forge.adapters.fake import Fake
@@ -79,15 +79,15 @@ def open_repo(env, client):
 def test_only_the_page_can_use_the_api(client):
     token, port = client.server.token, client.server.server_port
     assert client.server.server_address[0] == "127.0.0.1"
-    assert client.raw("GET", "/api/state")[0] == 403
-    assert client.raw("GET", "/api/state", **{"X-Forge-Token": "wrong"})[0] == 403
-    assert client.raw("GET", "/api/state", **{"X-Forge-Token": "\u00e9"})[0] == 403
+    assert client.raw("GET", "/api/overview")[0] == 403
+    assert client.raw("GET", "/api/overview", **{"X-Forge-Token": "wrong"})[0] == 403
+    assert client.raw("GET", "/api/overview", **{"X-Forge-Token": "\u00e9"})[0] == 403
     assert client.raw("POST", "/api/run", "{}", Origin="https://evil.example")[0] == 403
     # DNS rebinding: another site's name that resolves to 127.0.0.1
     evil = {"X-Forge-Token": token, "Host": f"evil.example:{port}"}
-    assert client.raw("GET", "/api/state", **evil)[0] == 403
+    assert client.raw("GET", "/api/overview", **evil)[0] == 403
     assert client.raw("GET", "/", Host=f"evil.example:{port}")[0] == 403
-    assert client("state")[0] == 200
+    assert client("overview")[0] == 200
 
 
 def test_pages_are_a_fixed_list_with_strict_headers(client):
@@ -95,21 +95,28 @@ def test_pages_are_a_fixed_list_with_strict_headers(client):
     assert code == 200 and client.server.token.encode() in body
     assert "script-src 'self';" in headers["Content-Security-Policy"]
     assert headers["X-Frame-Options"] == "DENY" and "Access-Control-Allow-Origin" not in headers
-    for path in ("/../server.py", "/..%2fserver.py", "/forge.ico/../../cli.py", "/ui/app.js"):
+    for path in (
+        "/../server.py",
+        "/..%2fserver.py",
+        "/forge.ico/../../cli.py",
+        "/js/../../server.py",
+        "/index.html",
+    ):
         assert client.raw("GET", path)[0] == 403
 
 
 def test_page_script_never_builds_html_from_text():
-    script = (ROOT / "src/forge/ui/app.js").read_text("utf-8")
-    assert not re.search(
-        r"innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(|new Function", script
-    )
+    for path in (ROOT / "src/forge/console/js").rglob("*.js"):
+        script = path.read_text("utf-8")
+        assert not re.search(
+            r"innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(|new Function", script
+        ), path
 
 
 def test_bad_requests_are_answered(client):
     assert client("nothing")[0] == 404
     assert client("run", {})[0] == 400
-    assert client("run/none")[0] == 409
+    assert client("workflow/none")[0] == 409
     assert client("run/../../x")[0] in (404, 409)
     token = {"X-Forge-Token": client.server.token}
     for body in ("[1]", "{", "null"):
@@ -130,9 +137,9 @@ def test_first_requests_can_arrive_together(tmp_path):
 
 
 def test_internal_errors_reach_the_window(client, monkeypatch):
-    monkeypatch.setattr("forge.view.state", lambda *a: 1 / 0)
-    code, out = client("state")
-    assert code == 500 and "division" in out["error"]
+    monkeypatch.setitem(live.BUILDERS, "overview", lambda orc: 1 / 0)
+    code, out = client("overview")
+    assert code == 500 and "division" in out["message"] and out["correlation_id"]
 
 
 # ---- working with runs
@@ -143,25 +150,25 @@ def test_whole_run_from_the_window(env, client):
     project = open_repo(env, client)
     code, out = client("run", {"project": project, "text": "build it", "files": [file("spec.md", b"SPEC")]})
     assert code == 200 and client.server.launched == [out["id"]]
-    run = f"run/{out['id']}"
+    run, page = f"run/{out['id']}", f"workflow/{out['id']}"
     assert work(env, client) == "waiting"
-    detail = client(run)[1]
+    detail = client(page)[1]
     assert detail["waiting_for"] == "plan" and detail["attachments"] == ["1-spec.md"]
     assert client(f"{run}/merge", {})[0] == 409  # nothing to deliver yet
     assert client(f"{run}/reject", {"text": " "})[0] == 409
     assert client(f"{run}/approve", {})[0] == 200
     assert work(env, client) == "waiting"
-    detail = client(run)[1]
+    detail = client(page)[1]
     assert detail["waiting_for"] == "delivery" and detail["report"]
     assert {a["agent"] for a in detail["attempts"]} >= {"cto", "backend-dev", "code-reviewer"}
-    assert [t["decision"] for t in detail["timeline"] if t["kind"] == "approval"] == ["approved", "pending"]
+    assert [m["decision"] for m in detail["conversation"] if m["decision"]] == ["approved", "pending"]
     assert "+GOOD" in client(f"{run}/diff")[1]["diff"]
     assert client(f"{run}/approve", {})[0] == 409  # must choose whether to merge
     before = len(client.server.launched)
     assert client(f"{run}/merge", {}) == (200, {})
     assert len(client.server.launched) == before
     assert (env.repo / "src/app.py").read_text() == "GOOD\n"
-    assert client(run)[1]["status"] == "delivered"
+    assert client(page)[1]["card"]["status"] == "delivered"
 
 
 def test_accept_leaves_main_alone(env, client):
@@ -205,7 +212,7 @@ def test_too_many_or_broken_files_create_no_run(env, client):
     project = open_repo(env, client)
     for files in ([file("a")] * 11, [file("big", b"x" * (10 * 2**20 + 1))], [{"name": "a", "data": "%%%"}]):
         assert client("run", {"project": project, "text": "x", "files": files})[0] in (400, 409)
-    assert client("state")[1]["runs"] == []
+    assert client("workflows")[1] == []
 
 
 def test_dead_worker_shows_as_interrupted(env, client):
@@ -215,7 +222,7 @@ def test_dead_worker_shows_as_interrupted(env, client):
     env.db.run(
         "UPDATE workflow_runs SET status='running', owner_pid=NULL, updated_at=? WHERE id=?", old, run_id
     )
-    assert client(f"run/{run_id}")[1]["status"] == "interrupted"
+    assert client(f"workflow/{run_id}")[1]["card"]["status"] == "interrupted"
     assert client(f"run/{run_id}/resume", {})[0] == 200
     assert client.server.launched == [run_id]
 
@@ -347,29 +354,30 @@ def test_attempts_and_metrics_in_plain_words_without_secrets(env, client):
     env.script("antigravity")  # reviews, while claude waits out its limit
     run_id, status = env.to_delivery()
     assert status == "waiting", env.said
-    detail = client(f"run/{run_id}")[1]
+    detail = client(f"workflow/{run_id}")[1]
     failed, done = [a for a in detail["attempts"] if a["agent"] == "backend-dev"]
-    assert failed["outcome"] == "usage limit reached" and failed["tokens"] is None
+    assert failed["outcome"] == "usage limit reached" and failed["tokens"]["source"] == "unavailable"
     assert failed["next"] == "The usage limit was reached. Switching to another engine."
     assert (
-        done["outcome"] == "succeeded" and done["tokens"]["in"] == 1200 and done["tokens"]["cached"] is None
+        done["outcome"] == "succeeded"
+        and done["tokens"]["input"] == 1200
+        and done["tokens"]["cached"] is None
     )
-    metrics = client(f"run/{run_id}/metrics")[1]
+    metrics = view.metrics(env.db, run_id)
     assert "usage limit reached" in metrics["overall"]["lost"]
     assert metrics["engines"]["claude"]["tokens"]["input_tokens"]["total"] is None
     for answer in (detail, metrics):
-        text = json.dumps(answer)
-        assert secret not in text and "prompt_hash" not in text and "assistant_output" not in text
+        text = json.dumps(answer, default=str)
+        assert secret not in text and "assistant_output" not in text
 
 
 def test_routing_and_empty_metrics(env, client):
     routes = client("routing")[1]
     code = next(r for r in routes if r["work"] == "Writing code")
-    assert "Backend Developer" in code["agents"]
-    assert code["engines"][0] == {"engine": "claude", "eligible": True, "reason": "preferred"}
+    assert "backend-dev" in code["agents"] and code["chosen"] == "claude"
+    assert code["candidates"][0]["eligible"] and code["candidates"][0]["reason"] == "preferred"
     run_id = env.start()
-    assert client(f"run/{run_id}/metrics")[1]["overall"]["attempts"] == 0
-    assert client("run/nope/metrics")[0] == 409
+    assert view.metrics(env.db, run_id)["overall"]["attempts"] == 0
 
 
 def test_attempts_from_before_this_milestone_still_show(env, client):
@@ -380,11 +388,11 @@ def test_attempts_from_before_this_milestone_still_show(env, client):
         ended_at="2026-01-01T00:00:05+00:00",
         usage='{"input_tokens": 7, "cache_read_input_tokens": 3, "plan_five_hour": 0.5, "plan_seven_day": 0.1}',
     )  # fmt: skip
-    (old,) = client(f"run/{run_id}")[1]["attempts"]
-    assert old["outcome"] == "usage limit reached" and old["next"] == "" and old["seconds"] == 5
-    assert old["tokens"] == {"in": 7, "out": None, "cached": 3, "estimated": False}
-    assert client("state")[1]["plan_usage"] == {"five_hour": 0.5, "seven_day": 0.1}
-    assert client(f"run/{run_id}/metrics")[1]["overall"]["tokens"]["cached_tokens"]["total"] == 3
+    (old,) = client(f"workflow/{run_id}")[1]["attempts"]
+    assert old["outcome"] == "usage limit reached" and old["next"] == ""
+    assert (old["tokens"]["input"], old["tokens"]["output"], old["tokens"]["cached"]) == (7, None, 3)
+    assert client("overview")[1]["pulse"]["plan_usage"] == {"five_hour": 0.5, "seven_day": 0.1}
+    assert view.metrics(env.db, run_id)["overall"]["tokens"]["cached_tokens"]["total"] == 3
 
 
 # ---- the task graph in the window
@@ -393,43 +401,41 @@ def test_attempts_from_before_this_milestone_still_show(env, client):
 def test_a_task_waits_for_approval_is_refused_and_tried_again(env, client):
     env.script(cto=[plan(task("api", "backend-dev", risk="high"), task("tests", "test-engineer"))])
     run_id = env.start()
-    run = f"run/{run_id}"
+    run, page = f"run/{run_id}", f"workflow/{run_id}"
     assert env.drive(run_id) == "waiting"
     assert client(f"{run}/pause", {})[0] == 409  # nothing is running
     assert client(f"{run}/approve", {})[0] == 200
     assert client.server.launched == [run_id]
     assert work(env, client) == "waiting", env.said
-    detail = client(run)[1]
-    assert detail["waiting_for"] == "task" and detail["approvals_waiting"] == 1
-    assert detail["ask"]["kind"] == "task" and detail["ask"]["task"] == "api"
-    assert detail["ask"]["risk"] == "high" and detail["ask"]["reason"]
+    detail = client(page)[1]
+    (asked,) = [a for a in detail["approvals"] if a["status"] == "pending"]
     tasks = {t["key"]: t for t in detail["tasks"]}
-    assert tasks["_design"]["step"] and not tasks["api"]["step"]
-    assert tasks["_design"]["status"] == "succeeded" and tasks["_design"]["tries"] == 1
-    assert tasks["api"]["status"] == "waiting_approval" and not tasks["api"]["can_retry"]
+    assert detail["waiting_for"] == "task" and asked["kind"] == "task" and asked["reason"]
+    assert asked["task_id"] == tasks["api"]["id"] and tasks["api"]["risk"] == "high"
+    assert tasks["_design"]["status"] == "succeeded" and tasks["_design"]["attempts"] == 1
+    assert tasks["api"]["status"] == "waiting_approval" and "retry:api" not in detail["can"]
     assert tasks["_check-1"]["reason"].startswith("waits for") and "_" not in tasks["_check-1"]["reason"]
-    assert {n["condition"] for n in tasks["_check-1"]["needs"]} == {"succeeded"}
+    assert {n["condition"] for n in tasks["_check-1"]["depends_on"]} == {"succeeded"}
     # the audit trail is not part of the conversation
-    assert all(t["kind"] != "audit" for t in detail["timeline"])
-    asked = [(t["ask"], t["task"], t["decision"]) for t in detail["timeline"] if t["kind"] == "approval"]
-    assert asked == [("plan", None, "approved"), ("task", "api", "pending")]
+    assert all(m["kind"] != "audit" for m in detail["conversation"])
+    assert [(m["ask"], m["decision"]) for m in detail["conversation"] if m["decision"]] == [
+        ("plan", "approved"), ("task", "pending")
+    ]  # fmt: skip
 
     assert client(f"{run}/reject", {"task": "api"})[0] == 409  # a reason is required
     assert client(f"{run}/approve", {"task": "tests"})[0] == 409
     assert client(f"{run}/reject", {"task": "api", "text": "not now"})[0] == 200
     assert work(env, client) == "blocked", env.said
-    detail = client(run)[1]
+    detail = client(page)[1]
     api = next(t for t in detail["tasks"] if t["key"] == "api")
-    assert api["status"] == "blocked" and api["can_retry"] and "not now" in api["reason"]
+    assert api["status"] == "blocked" and "not now" in api["reason"] and "retry:api" in detail["can"]
     assert client(f"{run}/retry", {})[0] == 409
     assert client(f"{run}/retry", {"task": "_design"})[0] == 409
     before = len(client.server.launched)
     assert client(f"{run}/retry", {"task": "api"}) == (200, {})
     assert len(client.server.launched) == before + 1
     assert work(env, client) == "waiting"
-    detail = client(run)[1]
-    assert detail["approvals_waiting"] == 1
-    decisions = [t["decision"] for t in detail["timeline"] if t.get("ask") == "task"]
+    decisions = [m["decision"] for m in client(page)[1]["conversation"] if m["ask"] == "task"]
     assert decisions == ["rejected", "pending"]
 
 
@@ -440,7 +446,7 @@ def test_decisions_while_a_worker_is_on_the_run(env, client, monkeypatch):
     monkeypatch.setattr("forge.engine.Orchestrator.active", lambda self: run_id)
     monkeypatch.setattr("forge.engine.Orchestrator._working", lambda self, run: True)
     assert client(f"run/{run_id}/pause", {})[0] == 200
-    assert client(f"run/{run_id}")[1]["pausing"] is True
+    assert "pause" not in client(f"workflow/{run_id}")[1]["can"]
     assert client(f"run/{run_id}/resume", {})[0] == 409
     monkeypatch.setattr("forge.engine.Orchestrator.active", lambda self: "another")
     assert client(f"run/{run_id}/reject", {"text": "no"})[0] == 409
@@ -451,7 +457,7 @@ def test_a_paused_run_resumes(env, client):
     run_id = env.start()
     env.db.run("UPDATE workflow_runs SET status='running' WHERE id=?", run_id)
     assert client(f"run/{run_id}/pause", {}) == (200, {"message": "paused"})
-    assert client(f"run/{run_id}")[1]["status"] == "paused"
+    assert client(f"workflow/{run_id}")[1]["card"]["status"] == "paused"
     assert client.server.launched == []
     assert client(f"run/{run_id}/resume", {})[0] == 200
     assert client.server.launched == [run_id]
@@ -464,12 +470,12 @@ def test_an_edited_plan_and_old_approvals_pair_with_their_messages(env, client):
     edited = env.orc().plan(run_id).model_dump(mode="json")
     edited["summary"] = "mine"
     env.orc().edit_plan(run_id, edited)
-    asked = [t for t in client(f"run/{run_id}")[1]["timeline"] if t["kind"] == "approval"]
-    assert [t["decision"] for t in asked] == ["cancelled", "pending"]
-    assert asked[1]["request"]["reason"] == "mine"
+    asked = [m["decision"] for m in client(f"workflow/{run_id}")[1]["conversation"] if m["decision"]]
+    assert asked == ["cancelled", "pending"]
+    assert client("approvals")[1][0]["reason"] == "mine"
     # before the audit trail: no typed events and an empty payload
     env.db.run("DELETE FROM events WHERE run_id=? AND type IS NOT NULL", run_id)
     env.db.run("UPDATE approvals SET payload='{}' WHERE run_id=?", run_id)
-    detail = client(f"run/{run_id}")[1]
-    assert [t["decision"] for t in detail["timeline"] if t["kind"] == "approval"] == ["cancelled", "pending"]
-    assert detail["ask"] == {"kind": "plan", "task": None, "title": None}
+    detail = client(f"workflow/{run_id}")[1]
+    assert [m["decision"] for m in detail["conversation"] if m["decision"]] == ["cancelled", "pending"]
+    assert detail["waiting_for"] == "plan"

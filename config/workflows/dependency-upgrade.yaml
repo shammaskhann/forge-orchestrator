@@ -1,0 +1,9 @@
+id: dependency-upgrade
+name: Dependency upgrade
+description: Move packages to newer versions and adapt the code
+words: [upgrade, update, bump, dependency, dependencies, package, packages, version, versions, migrate]
+guidance: |
+  List every package that changes, with its new version, in new_dependencies; without that no agent may edit the
+  dependency files.
+  Upgrade only what was asked for. Name the breaking changes you know of and the code they affect.
+  The existing checks are the main evidence, so keep them all.

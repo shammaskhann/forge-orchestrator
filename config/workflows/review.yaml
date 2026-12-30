@@ -1,0 +1,10 @@
+id: review
+name: Code review
+description: Read the code and write down what is wrong with it, changing nothing
+words: [review, audit, inspect, assess]
+writes: [docs]
+guidance: |
+  One documentation task writes docs/reviews/, in a file named after the subject. It lists findings, the most
+  serious first: file and line, what goes wrong and when, and a suggested correction.
+  Look at correctness, security, error handling and missing tests. Leave out matters of taste.
+  No code may change. A finding needs evidence in the code; what could not be checked is listed as such.

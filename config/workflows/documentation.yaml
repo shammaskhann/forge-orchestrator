@@ -1,0 +1,8 @@
+id: documentation
+name: Documentation
+description: Write or correct documentation from what the code really does
+words: [document, documentation, docs, readme, guide, explain, describe]
+writes: [docs]
+guidance: |
+  Only documentation may change. Every statement must come from the code or its settings, never from older text.
+  Examples and commands must match what is there now.

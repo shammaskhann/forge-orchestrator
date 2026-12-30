@@ -1,0 +1,8 @@
+id: bug-fix
+name: Bug fix
+description: Find the cause of wrong behaviour, prove it with a test and correct it
+words: [bug, fix, broken, crash, crashes, error, fails, failing, wrong, incorrect, regression, exception, issue]
+guidance: |
+  Name the likely cause and where you saw it in the code before you plan any change.
+  The test task must write a test that fails without the fix. State it as an acceptance criterion.
+  Correct the cause, not its symptom, and change nothing that is not needed for that.
