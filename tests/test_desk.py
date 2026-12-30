@@ -90,10 +90,10 @@ def test_an_agent_is_checked_before_it_is_saved(env, agents, client):  # noqa: F
 
 def test_an_agent_is_switched_off_and_on(env, client):  # noqa: F811
     def on():
-        return next(a for a in client("agents")[1] if a["id"] == "mobile-dev")["enabled"]
+        return next(a for a in client("agents")[1] if a["id"] == "frontend-dev")["enabled"]
 
-    assert client("agent/mobile-dev/disable", {}) == (200, {}) and not on()
-    assert client("agent/mobile-dev/enable", {}) == (200, {}) and on()
+    assert client("agent/frontend-dev/disable", {}) == (200, {}) and not on()
+    assert client("agent/frontend-dev/enable", {}) == (200, {}) and on()
 
 
 # ---- integrations

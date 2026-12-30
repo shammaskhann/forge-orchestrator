@@ -172,10 +172,10 @@ def test_a_denied_tool_stays_denied(env, forge, demo):
     assert "forbids env" in out and "succeeded" not in out
 
 
-def test_bad_arguments_and_project(env, forge, demo):
-    (env.home / "args.json").write_text('{"text": "from a file"}')
-    out = forge("integration", "preview", "demo", "echo", "--args", f"@{env.home / 'args.json'}").output
-    assert "from a file" in out
+def test_bad_arguments_and_project(env, forge, demo, github):
+    (env.home / "args.json").write_text('{"owner": "from-a-file", "repo": "r"}')
+    out = forge("integration", "preview", "github", "repo_get", "--args", f"@{env.home / 'args.json'}").output
+    assert "from-a-file" in out
     result = forge("integration", "preview", "demo", "echo", "--args", "[1]", code=1)
     assert isinstance(result.exception, ForgeError)
     result = forge("integration", "preview", "demo", "echo", "--project", "nope", code=1)
