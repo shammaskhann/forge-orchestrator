@@ -14,6 +14,7 @@ class Claude(Adapter):
     name = "claude"
     can_write = True
     exe_names = ("claude",)
+    tool_servers = True
     notes = ("No OS sandbox on native Windows; access is limited by the tool rules.",)
 
     def command(self, exe: str, request: ExecutionRequest, log_dir: Path) -> Command:
@@ -23,6 +24,12 @@ class Claude(Adapter):
                 "deny": ["Read(**/.env)", "Read(**/.env.*)", "Read(~/.ssh/**)", "Read(~/.aws/**)"]
             }
         }
+        servers = {}
+        if server := request.tool_server:
+            servers[server.name] = {
+                "type": "stdio", "command": server.command[0], "args": server.command[1:], "env": server.environment,
+            }  # fmt: skip
+            rules["permissions"]["allow"] = [f"mcp__{server.name}__{t}" for t in server.tools]
         argv = [
             exe, "-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence",
             "--tools", ",".join(tools),  # no blanket approval: that would allow reads outside the workspace
@@ -31,6 +38,8 @@ class Claude(Adapter):
             "--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands",
             "--settings", json.dumps(rules), "--max-turns", str(self.settings.max_turns),
         ]  # fmt: skip
+        if servers:
+            argv += ["--mcp-config", json.dumps({"mcpServers": servers})]
         if self.model:
             argv += ["--model", self.model]
         if request.output_contract.json_schema:

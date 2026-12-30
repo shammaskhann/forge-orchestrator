@@ -42,6 +42,7 @@ class CliRuntime:
             engine=engine,
             workspace_write=engine.file_editing,
             command_execution=False,  # no FORGE profile grants a shell
+            mcp=getattr(self.adapter, "tool_servers", False),
             session_persistence=engine.session_continuation,
             workspace_mode="isolated_worktree",
         )

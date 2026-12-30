@@ -9,11 +9,14 @@ _KINDS = {
     "list_dir": "search", "find_by_name": "search", "grep_search": "search", "edit": "edit", "write": "edit",
     "apply_patch": "edit",
 }  # fmt: skip
+_TOOL = re.compile(r"(?:mcp__forge__|forge_)(\w[\w-]*__[\w-]+)$")
 _WORKTREE = re.compile(r"^.*?[\\/]wt[\\/][^\\/]+[\\/][^\\/]+[\\/]?")
 
 
 def _step(tool: str, args: dict, failed: bool = False) -> dict | None:
     kind = _KINDS.get(tool.lower())
+    if found := _TOOL.match(tool):  # one of the tools FORGE's own server offers
+        return {"kind": "denied" if failed else "tool", "text": found[1].replace("__", "/", 1)}
     if kind is None:
         return None
     args = {k.lower(): v for k, v in args.items() if isinstance(v, str)}

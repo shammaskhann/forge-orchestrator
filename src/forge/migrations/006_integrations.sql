@@ -78,3 +78,9 @@ CREATE VIEW usage_records AS
     json_extract(usage, '$.output_tokens'), json_extract(usage, '$.cached_tokens'),
     json_extract(usage, '$.estimated_usd'), CASE WHEN json_extract(usage, '$.estimated_usd') IS NULL THEN NULL ELSE 'USD' END,
     COALESCE(json_extract(usage, '$.usage_source'), 'unavailable'), status, started_at FROM agent_runs;
+
+-- What the tool server of an attempt may assume about whoever calls it.
+ALTER TABLE agent_runs ADD COLUMN cwd TEXT;
+ALTER TABLE agent_runs ADD COLUMN writes TEXT;                            -- code, tests, docs or nothing
+ALTER TABLE workflow_runs ADD COLUMN template TEXT NOT NULL DEFAULT '';   -- id@hash of the workflow template
+ALTER TABLE workflow_runs ADD COLUMN tools TEXT;                          -- JSON patterns the template allows; NULL: no extra limit

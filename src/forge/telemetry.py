@@ -110,6 +110,7 @@ class RunRepository:
         context_hash: str | None = None,
         agent_version: str | None = None,
         agent_hash: str | None = None,
+        writes: str | None = None,
     ) -> int:
         stamp = now()
         # Attempts of a task are counted, and each points to the one before it. Steps without a task go by stage.
@@ -126,7 +127,7 @@ class RunRepository:
             idempotency_key=request.metadata.idempotency_key or None,
             prompt_hash=sha256(request.prompt), context_tokens=context_tokens,
             context_id=context_id, context_hash=context_hash, agent_version=agent_version,
-            agent_hash=agent_hash, attempt=len(earlier) + 1, previous_uuid=earlier[0]["uuid"] if earlier else None,
+            agent_hash=agent_hash, cwd=str(request.working_directory), writes=writes, attempt=len(earlier) + 1, previous_uuid=earlier[0]["uuid"] if earlier else None,
         )  # fmt: skip
 
     def record(self, event: ExecutionEvent) -> None:

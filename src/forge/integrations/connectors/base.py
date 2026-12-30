@@ -289,6 +289,9 @@ class Connector:
     # ---- the adapter
 
     async def operations(self) -> list[Operation]:
+        return self.listing()
+
+    def listing(self) -> list[Operation]:
         return [
             Operation(
                 integration_id=self.integration_id,

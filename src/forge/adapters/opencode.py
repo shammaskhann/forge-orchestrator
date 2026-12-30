@@ -14,6 +14,7 @@ class OpenCode(Adapter):
     exe_names = ("opencode",)
     auth_modes = ("none (free models)",)
     native_schema = False
+    tool_servers = True
     notes = (
         "No schema option: FORGE finds the JSON in the answer.",
         "Can go silent and never exit; a watchdog stops it.",
@@ -36,6 +37,13 @@ class OpenCode(Adapter):
             },
             "share": "disabled", "autoupdate": False,
         }  # fmt: skip
+        if server := request.tool_server:
+            config["mcp"] = {
+                server.name: {
+                    "type": "local", "command": server.command, "environment": server.environment, "enabled": True,
+                }
+            }  # fmt: skip
+            config["permission"] |= {f"{server.name}_{t}": "allow" for t in server.tools}
         # Inline config outranks an opencode.json inside the repository.
         env = {"OPENCODE_CONFIG_CONTENT": json.dumps(config)}
         return Command(

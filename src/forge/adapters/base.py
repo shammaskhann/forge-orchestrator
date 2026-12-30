@@ -66,6 +66,7 @@ class Adapter:
     exe_names: tuple[str, ...] = ()
     auth_modes: tuple[str, ...] = ("cli sign-in",)
     native_schema = True  # the CLI itself enforces a JSON schema
+    tool_servers = False  # can be handed FORGE's own tool server
     notes: tuple[str, ...] = ()
 
     def __init__(self, settings: Settings):

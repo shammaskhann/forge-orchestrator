@@ -21,7 +21,7 @@ from ..checks import find_program
 from ..config import ProjectConfig, home, load_project
 from ..context import is_secret_path, redact
 from ..process import run_process
-from ..workspace import CHECK_CONFIG, MANIFESTS, PROTECTED, GitError, _match, git
+from ..workspace import CHECK_CONFIG, MANIFESTS, PROTECTED, GitError, git, matches
 from .contract import (
     CallContext,
     Health,
@@ -124,6 +124,9 @@ class RepositoryTools:
         self.allow_manifests = allow_manifests
 
     async def operations(self) -> list[Operation]:
+        return self.listing()
+
+    def listing(self) -> list[Operation]:
         return [
             Operation(
                 integration_id=self.integration_id, name=name, description=text, input_schema=schema,
@@ -196,13 +199,13 @@ class RepositoryTools:
             name = rel.rsplit("/", 1)[-1]
             if is_secret_path(rel):
                 return "may hold secrets"
-            if _match(rel, PROTECTED) or _match(rel, protected):
+            if matches(rel, PROTECTED) or matches(rel, protected):
                 return "is protected"
-            if _match(name, CHECK_CONFIG + _TOOL_CONFIG) or name.lower() == "conftest.py":
+            if matches(name, CHECK_CONFIG + _TOOL_CONFIG) or name.lower() == "conftest.py":
                 return "configures the checks"
             if _INSTALLED.intersection(rel.lower().split("/")):
                 return "belongs to installed packages"
-            if not self.allow_manifests and _match(name, MANIFESTS):
+            if not self.allow_manifests and matches(name, MANIFESTS):
                 return "is a dependency file and no new dependency was approved"
         return None
 

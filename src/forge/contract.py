@@ -82,6 +82,15 @@ class RequestMetadata(Contract):
     idempotency_key: str = ""  # the same for every attempt at the same work
 
 
+class ToolServer(Contract):
+    """FORGE's own MCP server for one attempt. An engine that supports it starts it and may use only its tools."""
+
+    name: str
+    command: list[str]
+    environment: dict[str, str] = {}
+    tools: list[str]
+
+
 class ExecutionRequest(Contract):
     schema_version: Literal["1.0"] = SCHEMA_VERSION
     run_id: UUID = Field(default_factory=uuid4)  # one attempt on one engine
@@ -98,6 +107,7 @@ class ExecutionRequest(Contract):
     timeout_seconds: int = Field(1800, gt=0)
     output_contract: OutputContract = OutputContract()
     metadata: RequestMetadata = RequestMetadata()
+    tool_server: ToolServer | None = None
 
     @field_validator("working_directory")
     @classmethod

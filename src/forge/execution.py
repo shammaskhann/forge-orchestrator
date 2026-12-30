@@ -33,6 +33,7 @@ from .contract import (
     ResultStatus,
     SkillReference,
     Timing,
+    ToolServer,
     sha256,
     utcnow,
 )
@@ -108,8 +109,16 @@ class Outcome:
 
 
 class ExecutionService:
-    def __init__(self, db: DB, settings: Settings, router: Router, guard: ResourceGuard):
-        self.settings, self.router, self.guard = settings, router, guard
+    def __init__(
+        self,
+        db: DB,
+        settings: Settings,
+        router: Router,
+        guard: ResourceGuard,
+        tools: Callable[[Assignment, str], ToolServer | None] = lambda work, attempt: None,
+    ):
+        """`tools` says which tool server an attempt gets, if any."""
+        self.settings, self.router, self.guard, self.tools = settings, router, guard, tools
         self.runs = RunRepository(db)
 
     async def run(
@@ -127,9 +136,12 @@ class ExecutionService:
         """
         engines, problems = self.router.candidates(work.agent, work.avoid)
         settings = self._limits(work)
-        waiting = False
+        waiting, tried = False, []
         for place, engine in enumerate(engines):
             first, history = work.prompt + self._schema_text(engine, work), []
+            self.router.record(
+                work.agent, work.avoid, work.workflow_run_id, work.task_row_id, engine.name, tried
+            )
             prompt = first
             while True:
                 if waiting:
@@ -160,6 +172,7 @@ class ExecutionService:
                 phase(TaskStatus.RETRY_WAIT, str(request.run_id), f"{error.category}: {decision.reason}")
                 waiting = True
                 if decision.action == Action.FALLBACK:
+                    tried.append((engine.name, str(error.category)))
                     break
                 history.append(error.category)
                 prompt = _next_prompt(decision, first, prompt, error, result)
@@ -214,6 +227,9 @@ class ExecutionService:
     async def _attempt(self, work, engine: Adapter, prompt, number, cancelled, note, save_partial, phase):
         """Launch once and judge the outcome. Engine failures come back as data."""
         request = self._request(work, engine, prompt, number)
+        if engine.tool_servers:
+            server = self.tools(work, str(request.run_id))
+            request = request.model_copy(update={"tool_server": server})
         authorize(work, engine, request)
         queued = utcnow()
         self.runs.create(
@@ -221,7 +237,7 @@ class ExecutionService:
             log_dir=str(log_dir_for(request)), context_tokens=work.context_tokens,
             workflow_run_id=work.workflow_run_id, context_id=work.context_id,
             context_hash=work.composed and work.composed.context_hash,
-            agent_version=work.agent.version, agent_hash=work.agent.content_hash,
+            agent_version=work.agent.version, agent_hash=work.agent.content_hash, writes=work.agent.writes,
         )  # fmt: skip
         try:
             return await self._judge(work, engine, request, queued, cancelled, note, save_partial, phase)

@@ -25,12 +25,14 @@ from .checks import CheckResult, run_checks
 from .compose import compose
 from .config import ProjectConfig, Settings, home
 from .context import ContextPackager, manifest, references, repo_map
-from .contract import ContextPack, ErrorCategory, ExecutionResult, SkillReference
+from .contract import ContextPack, ErrorCategory, ExecutionResult, SkillReference, ToolServer
 from .db import DB, now
 from .definitions import Agent, Composed, Work
 from .execution import Assignment, Blocked, Cancelled, ExecutionService, ForgeError, Outcome
 from .graph import Dependency, TaskGraph, path_lengths, resolve, validate_graph
 from .graph_store import REFUSED, GraphStore
+from .integrations.contract import Caller
+from .integrations.hub import Integrations, grants_of, server_for
 from .models import (
     TASK_FINAL,
     TASK_LEASED,
@@ -80,15 +82,28 @@ class Orchestrator:
         self.state = StateService(db, settings.lease_seconds)
         self.store = RegistryStore(db)
         self.registry = Registry.load(settings, off=self.store.off())
-        self.router = Router(db, adapters or all_adapters(settings), settings.quota_cooldown_minutes)
+        self.integrations = Integrations(db, settings, adapters or all_adapters(settings))
+        self.router = Router(
+            db, self.integrations.adapters, settings.quota_cooldown_minutes, self.integrations.runtimes_off
+        )
         self.guard = ResourceGuard(settings, gate)
-        self.service = ExecutionService(db, settings, self.router, self.guard)
+        self.service = ExecutionService(db, settings, self.router, self.guard, self._tools)
         self.graphs = GraphStore(db, self.state, settings, self.registry)
         self.steps = Steps(self)
 
     @property
     def agents(self) -> dict[str, Agent]:
         return self.registry.agents
+
+    def _tools(self, work: Assignment, attempt: str) -> ToolServer | None:
+        """The tool server for one attempt, if the user has switched on a tool that its agent may use."""
+        run = self.row(work.workflow_run_id)
+        caller = Caller(
+            agent_id=work.agent.id, project_id=run["project_id"], run_id=run["id"], task_id=work.task_row_id,
+            run_uuid=attempt, grants=grants_of(run["tools"]),
+        )  # fmt: skip
+        tools = self.integrations.wants_tools(caller, work.agent.writes is not None)
+        return server_for(attempt, tools) if tools else None
 
     # ---- run records -------------------------------------------------------------------------
 
@@ -329,6 +344,7 @@ class Orchestrator:
         with self.db.tx():
             for a in self.db.all("SELECT id FROM approvals WHERE run_id = ? AND status = 'pending'", run_id):
                 self.state.decide(a["id"], ApprovalStatus.CANCELLED)
+            self.integrations.cancel_approvals(run_id)
             for t in self.graphs.tasks(run_id):
                 if t["status"] not in TASK_FINAL:
                     self.state.task(
@@ -527,6 +543,7 @@ class Orchestrator:
         self._claim(run_id)
         alive = asyncio.create_task(self._stay_alive(run_id))
         try:
+            self.integrations.refresh()
             self._recover(self.row(run_id))
             with self.db.tx():
                 self.graphs.adopt(self.row(run_id))

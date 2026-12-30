@@ -1,10 +1,12 @@
 """Pick engines for an agent: preferred first, skipping any that cannot do the job now."""
 
+import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from .adapters import Adapter
-from .db import DB
+from .db import DB, now
 from .registry import Agent
 
 
@@ -18,8 +20,15 @@ class RouteChoice:
 
 
 class Router:
-    def __init__(self, db: DB, adapters: dict[str, Adapter], cooldown_minutes: int):
-        self.db, self.adapters, self.cooldown = db, adapters, cooldown_minutes
+    def __init__(
+        self,
+        db: DB,
+        adapters: dict[str, Adapter],
+        cooldown_minutes: int,
+        off: Callable[[], dict[str, str]] = dict,
+    ):
+        """`off` names the engines the user has switched off as an integration, and why."""
+        self.db, self.adapters, self.cooldown, self.off = db, adapters, cooldown_minutes, off
 
     def cooling(self, engine: str) -> bool:
         """After a rate limit, wait as long as the provider said, or else the configured cooldown."""
@@ -39,6 +48,8 @@ class Router:
         adapter = self.adapters.get(name)
         if adapter is None or not adapter.config.enabled:
             return "disabled"
+        if why := self.off().get(name):
+            return why
         if agent.writes and not adapter.can_write:
             return "read-only engine"
         if adapter.executable() is None:
@@ -63,3 +74,19 @@ class Router:
         choices = self.explain(agent, avoid)
         usable = [self.adapters[c.engine] for c in choices if c.eligible]
         return usable, [f"{c.engine}: {c.reason}" for c in choices if not c.eligible]
+
+    def record(self, agent: Agent, avoid, run_id: str, task_id: int | None, chosen: str, tried: list) -> None:
+        """Keep why this engine got the work and the others did not."""
+        failed = dict(tried)
+        self.db.insert(
+            "routing_decisions", run_id=run_id, task_id=task_id, chosen=chosen,
+            needs=json.dumps({"agent": agent.id, "work": agent.profile, "writes": agent.writes}),
+            fallback_from=tried[-1][0] if tried else None, at=now(),
+            candidates=json.dumps([
+                {
+                    "id": c.engine, "kind": "agent_runtime", "eligible": c.eligible and c.engine not in failed,
+                    "reason": f"it failed: {failed[c.engine]}" if c.engine in failed else c.reason,
+                }
+                for c in self.explain(agent, avoid)
+            ]),
+        )  # fmt: skip
