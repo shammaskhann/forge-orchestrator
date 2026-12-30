@@ -154,7 +154,7 @@ export function createFloor({ onpick, compact = false } = {}) {
     for (const n of next.nodes) {
       let d = shown.get(n.key);
       if (!d) { d = el("button", { type: "button", "data-node": n.key, onclick: () => onpick?.(graph.byKey[n.key]) }); shown.set(n.key, d); layer.append(d); }
-      d.className = `node n-${n.type} s-${n.state}${n.kind ? " k-" + n.kind : ""}${picked === n.key ? " picked" : ""}`;
+      d.className = `node n-${n.type} s-${n.state}${n.status === "queued" || n.status === "retry_wait" ? " idle" : ""}${n.kind ? " k-" + n.kind : ""}${picked === n.key ? " picked" : ""}`;
       const run = n.attempts?.find((a) => a.status === "running"), key = JSON.stringify([n.state, n.status, n.title, run?.id, run?.now?.text, n.attempts?.map((a) => a.status), n.approval?.status]);
       if (d.dataset.seen !== key) { d.dataset.seen = key; d.replaceChildren(...face(n, now).flat(3).filter(Boolean)); d.setAttribute("aria-label", `${n.type === "task" ? agentName(n.agent) + ": " : ""}${n.title}. ${n.state === "ask" ? "Needs you" : n.state === "open" ? "Open" : n.state === "shut" ? "Closed" : say(n.status || n.state)}${run ? ". " + doing(run) : ""}`); }
       const since = d.querySelector("[data-since]"); if (since) since.textContent = clock((now - Date.parse(since.dataset.since)) / 1000);

@@ -14,7 +14,7 @@ export default {
     const view = ctx.query.view || "board", runs = [...new Set(tasks.map((t) => t.run_id))];
     return [head("Tasks", runs.length > 1 ? "The tasks of your recent workflows." : "The tasks of the current workflow."),
       el("div", { class: "chips-nav" }, [["board", "Board"], ["list", "List"]].map(([id, label]) => el("a", { href: "#/tasks?view=" + id, "aria-current": id === view ? "true" : null }, label))),
-      view === "board" ? el("div", { class: "lanes" }, LANES.map(([name, states]) => { const mine = tasks.filter((t) => states.includes(t.status)); return el("section", { class: "lane-col" }, el("h2", {}, name, " ", el("span", { class: "soft" }, String(mine.length))), mine.slice(0, 40).map(card), mine.length > 40 && el("p", { class: "soft" }, `${mine.length - 40} more in the list`)); }))
+      view === "board" ? el("div", { class: "board" }, LANES.map(([name, states]) => { const mine = tasks.filter((t) => states.includes(t.status)); return el("section", { class: "lane-col" + (mine.length ? "" : " none") }, el("h2", {}, name, " ", el("span", { class: "soft" }, String(mine.length))), mine.slice(0, 40).map(card), mine.length > 40 && el("p", { class: "soft" }, `${mine.length - 40} more in the list`)); }))
         : table("tasks", [["Task", (t) => link(`/tasks/${t.run_id}/${t.id}`, t.title)], ["Agent", (t) => agentName(t.agent)], ["State", (t) => pill(t.status)], ["Why", (t) => t.reason], ["Risk", (t) => words(t.risk)], ["Tries", (t) => t.attempts, { num: true }], ["Workflow", (t) => link("/workflows/" + t.run_id, t.run_id)]], tasks, { search: (t) => `${t.title} ${t.key} ${t.reason}`, filters: [["State", (t) => t.status], ["Agent", (t) => t.agent], ["Workflow", (t) => t.run_id]] })];
   },
   detail: {

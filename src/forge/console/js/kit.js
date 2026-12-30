@@ -1,5 +1,5 @@
 // The parts every screen is made of.
-import { $, el, svg, words, day, ago } from "./dom.js";
+import { $, el, svg, words, day, ago, engineName } from "./dom.js";
 
 /* ---- icons: 20 x 20 line drawings ---- */
 const ICONS = {
@@ -166,8 +166,8 @@ export function schemaForm(schema) {
 export const ENGINE_COLORS = { claude: "var(--c1)", opencode: "var(--c2)", antigravity: "var(--c3)" };
 export function days(points, names, unit) {
   const top = Math.max(1, ...points.map((p) => names.reduce((s, n) => s + (p.values[n] || 0), 0)));
-  return el("figure", { class: "days" }, el("div", { class: "legend" }, names.map((n) => el("span", {}, el("i", { style: { background: ENGINE_COLORS[n] || "var(--soft)" } }), n))),
-    el("div", { class: "cols", role: "img", "aria-label": `${unit} per day; the table below has the numbers` }, points.map((p) => { const sum = names.reduce((s, n) => s + (p.values[n] || 0), 0); return el("div", { class: "col", tabindex: 0, title: `${p.label}\n${names.map((n) => `${n}: ${p.values[n]?.toLocaleString("en-US") ?? "not reported"}`).join("\n")}` }, el("div", { class: "bar" }, names.map((n) => p.values[n] ? el("i", { style: { height: `${(100 * p.values[n]) / top}%`, background: ENGINE_COLORS[n] || "var(--soft)" } }) : null)), el("small", {}, new Date(p.label + "T12:00").toLocaleDateString([], { weekday: "short" })), el("small", { class: "num" }, sum ? (sum >= 1000 ? Math.round(sum / 1000) + "K" : sum) : "0")); })),
-    el("details", {}, el("summary", {}, "Show as a table"), el("div", { class: "scroll" }, el("table", {}, el("tr", {}, el("th", {}, "Day"), names.map((n) => el("th", { class: "num" }, n))), points.map((p) => el("tr", {}, el("td", {}, p.label), names.map((n) => el("td", { class: "num" }, p.values[n]?.toLocaleString("en-US") ?? "not reported"))))))));
+  return el("figure", { class: "days" }, el("div", { class: "legend" }, names.map((n) => el("span", {}, el("i", { style: { background: ENGINE_COLORS[n] || "var(--soft)" } }), engineName(n)))),
+    el("div", { class: "cols", role: "img", "aria-label": `${unit} per day; the table below has the numbers` }, points.map((p) => { const sum = names.reduce((s, n) => s + (p.values[n] || 0), 0); return el("div", { class: "col", tabindex: 0, title: `${p.label}\n${names.map((n) => `${n}: ${p.values[n]?.toLocaleString("en-US") ?? "not reported"}`).join("\n")}` }, el("div", { class: "bar" }, names.map((n) => p.values[n] ? el("i", { style: { height: `${(100 * p.values[n]) / top}%`, background: ENGINE_COLORS[n] || "var(--soft)" } }) : null)), el("small", {}, new Date(p.label + "T12:00").toLocaleDateString([], points.length > 10 ? { day: "numeric" } : { weekday: "short" })), el("small", { class: "num" }, sum ? (sum >= 1000 ? Math.round(sum / 1000) + "K" : sum) : "0")); })),
+    el("details", {}, el("summary", {}, "Show as a table"), el("div", { class: "scroll" }, el("table", {}, el("tr", {}, el("th", {}, "Day"), names.map((n) => el("th", { class: "num" }, engineName(n)))), points.map((p) => el("tr", {}, el("td", {}, p.label), names.map((n) => el("td", { class: "num" }, p.values[n]?.toLocaleString("en-US") ?? "not reported"))))))));
 }
 
